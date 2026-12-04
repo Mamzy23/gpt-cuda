@@ -46,3 +46,35 @@ The idea of BPE: start with the 256 possible bytes as the alphabet. Repeatedly f
 3. What is the trade-off between `stride=1` and `stride=max_length`?
 
 **Break it on purpose.** In `__getitem__`, change `y`'s slice to `start : start + max_length` (no shift). The tests will fail. Then think about what a model trained like that would learn (hint: the answer is in its input).
+
+## 3. Token + positional embeddings (`model/embeddings.py`)
+
+**What it does.** Turns integer token ids into vectors the transformer can compute with. Each token becomes the sum of two learned vectors: a *token embedding* (which token is it?) and a *position embedding* (where in the window is it?). Dropout is applied to the sum.
+
+**Why it is designed this way.**
+- An embedding is just a table lookup: row `id` of a `(vocab, D)` matrix. Training adjusts the rows. It is the same as a one-hot vector times the matrix, without building the huge one-hot.
+- Attention treats its input as a *set*: shuffle the tokens and, without positions, the output is shuffled the same way. Adding a position vector is what lets the model tell "dog bites man" from "man bites dog".
+- GPT-2 *learns* positions (one table row per position). The table has `context_length = 1024` rows, so the model cannot read a longer window. We raise `ValueError` instead of letting PyTorch fail with an index error.
+- We **add** the two vectors (not concatenate) so the width stays `D` and the blocks do not change size.
+- The `(T, D)` position table broadcasts over the batch: every sequence gets the same position vectors.
+- Size at GPT-2 124M: token table 50,257 x 768 = 38.6M parameters (nearly a third of the model), position table 1024 x 768 = 0.79M. Later the output head will reuse the token table (weight tying), as the OpenAI weights do.
+
+**Shapes** (real run: the-verdict text, `batch_size=8`, `max_length=4`, `D=768`):
+
+| Stage | Tensor | Shape | dtype |
+|---|---|---|---|
+| dataloader input `x` | token ids | `(8, 4)` | int64 |
+| dataloader target `y` | ids shifted by one (not used here) | `(8, 4)` | int64 |
+| `tok_emb(x)` | token vectors | `(8, 4, 768)` | float32 |
+| `pos_emb(arange(4))` | position vectors | `(4, 768)` | float32 |
+| `tok + pos` | broadcast sum | `(8, 4, 768)` | float32 |
+| `dropout(...)` = module output | input to block 1 | `(8, 4, 768)` | float32 |
+
+First row of `x`: `[40, 367, 2885, 1464]`. The shape stays `(B, T, D)` from here until the output head.
+
+**Questions you should be able to answer.**
+1. Why does the model need position embeddings at all? What would two sentences with the same words in a different order look like to attention without them?
+2. In `tok + pos`, shapes are `(8, 4, 768)` and `(4, 768)`. Walk through how broadcasting lines them up, and why `pos` needs no batch dimension.
+3. Why can GPT-2 not process 2,000 tokens at once, and which exact tensor sets that limit?
+
+**Break it on purpose.** In `forward`, return `self.drop(tok)` (drop the position term). The tests `test_matches_manual_table_lookup` and `test_position_matters` fail, because the same token now gets the same vector at every position. Also feed a `(1, 1025)` batch to see the `ValueError`.
