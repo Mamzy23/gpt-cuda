@@ -118,3 +118,42 @@ So token 3 takes 43% of its output from token 2's value, 22% from token 1, and s
 3. This module gives the same output (just permuted) if you shuffle the input tokens. Why? And what in the full model fixes it?
 
 **Break it on purpose.** Remove `/ self.d_out**0.5`, use `d_out=512`, and print `w.max(-1).values.mean()`. Compare with the scaled version. The weights get close to one-hot. Also change `dim=-1` to `dim=-2` in softmax: rows no longer sum to 1 and `test_weights_are_distributions` fails.
+## 5. Causal mask (`SelfAttention(..., causal=True)`)
+
+**What it does.** Stops token `i` from attending to any token `j > i`. After this, the output at position `i` depends only on tokens `0..i`. The cells above the diagonal of the `(T, T)` score matrix are set to `-inf` just before softmax, so their weights come out exactly 0.
+
+**Why it is designed this way.**
+- GPT-2 is trained so that position `i` predicts token `i+1` (that is the shifted `y` from the dataloader). If position `i` could look at token `i+1`, it would just copy the answer and learn nothing. The mask also makes all `T` predictions of one window valid at once, instead of needing `T` separate runs.
+- It must also hold at generation time: the model sees at inference exactly the situation it was trained on.
+- We use `-inf` *before* softmax, not "zero after". `exp(-inf) = 0`, and softmax still divides by the sum of the *remaining* entries, so each row still sums to 1. Zeroing the weights after softmax would leave rows summing to less than 1.
+- The diagonal is never masked, so no row is entirely `-inf` (that would give `nan`).
+- The mask is built from `T` on the fly (`torch.triu(ones(T, T), diagonal=1)`), so any `T` works. `diagonal=1` means "start one above the main diagonal", which keeps the diagonal itself visible.
+- `causal` defaults to `False` so the unmasked head from entry 4 stays available as a plain object to study. The multi-head module in entry 6 is always causal, like GPT-2.
+
+**Shapes.** Same as entry 4. The mask is `(T, T)` bool and broadcasts over the batch: `scores (B, T, T)`, `future (T, T)`.
+
+**The softmax with the mask, step by step.** Same run as entry 4 (seed 0, `T=4`). Take row 1 (token 1 may see tokens 0 and 1 only):
+
+| Step | Result for row 1 |
+|---|---|
+| scaled scores | `[0.261, 0.156, -0.308, -0.301]` |
+| mask `j > 1` with `-inf` | `[0.261, 0.156, -inf, -inf]` |
+| subtract max (`0.261`) | `[0, -0.105, -inf, -inf]` |
+| `exp` | `[1.000, 0.900, 0, 0]` (`exp(-inf)` is exactly 0) |
+| sum = `1.900`, divide | `[0.526, 0.474, 0, 0]` |
+
+The full weight matrix for that run (row `i` = token `i`, column `j` = token it looks at):
+
+```
+[[1.000, 0,     0,     0    ],     token 0 can only see itself, so weight 1
+ [0.526, 0.474, 0,     0    ],
+ [0.311, 0.405, 0.284, 0    ],
+ [0.156, 0.221, 0.427, 0.196]]     last row: unchanged from entry 4, it was never masked
+```
+
+**Questions you should be able to answer.**
+1. Why does the mask go on the scores before softmax, and what is wrong with multiplying the weights by a 0/1 mask after softmax?
+2. Why is row 0 of the weights always `[1, 0, 0, ...]`? What would `diagonal=0` in `triu` do instead, and why would that break the first row?
+3. If you change token 5 of an input, which output positions can change? Which cannot? (Test: `test_output_does_not_depend_on_future_tokens`.)
+
+**Break it on purpose.** Set `causal=False` in the test above (or delete the `masked_fill`). `test_output_does_not_depend_on_future_tokens` and `test_causal_weights_are_lower_triangular` fail. Then try the "mask after softmax" bug: replace the masked fill with `weights = weights.masked_fill(future, 0)` after the softmax and print `w.sum(-1)`. The rows no longer sum to 1.
