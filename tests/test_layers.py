@@ -1,4 +1,4 @@
-import importlib.util
+﻿import importlib.util
 import math
 from pathlib import Path
 
@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from model.layers import LayerNorm
+from model.layers import GELU, LayerNorm
 
 REF_GPT = Path(__file__).parents[1] / "reference/ch04/01_main-chapter-code/gpt.py"
 ATOL = 1e-5
@@ -101,3 +101,46 @@ def test_layernorm_unbiased_variance_would_differ():
     x = torch.randn(1, 1, 8)
     wrong = (x - x.mean(-1, keepdim=True)) / torch.sqrt(x.var(-1, keepdim=True) + 1e-5)
     assert not torch.allclose(ln(x), wrong, atol=1e-3)
+
+
+# ---------------------------------------------------------------- GELU
+
+
+def test_gelu_shape_preserved():
+    x = torch.randn(2, 5, 64)
+    assert GELU()(x).shape == x.shape
+
+
+def test_gelu_known_values():
+    x = torch.tensor([-10.0, 0.0, 10.0])
+    out = GELU()(x)
+    torch.testing.assert_close(out, torch.tensor([0.0, 0.0, 10.0]), atol=1e-6, rtol=0)
+
+
+def test_gelu_matches_torch_tanh_version():
+    x = torch.linspace(-6, 6, 1001)
+    torch.testing.assert_close(
+        GELU()(x), F.gelu(x, approximate="tanh"), atol=1e-6, rtol=1e-5
+    )
+
+
+def test_gelu_matches_reference():
+    x = torch.linspace(-6, 6, 1001)
+    torch.testing.assert_close(GELU()(x), load_reference().GELU()(x), atol=1e-6, rtol=1e-5)
+
+
+def test_gelu_is_close_to_exact_but_not_identical():
+    """The tanh form approximates x*Phi(x). Close (< 1e-3) but a different function,
+    which is why we must not swap in the exact erf version for the OpenAI weights."""
+    x = torch.linspace(-6, 6, 1001)
+    exact = F.gelu(x)  # erf-based
+    diff = (GELU()(x) - exact).abs().max()
+    assert 1e-5 < diff < 1e-3
+
+
+def test_gelu_is_not_relu_it_dips_below_zero():
+    # Unlike ReLU, GELU has a small negative dip: min is about -0.17 near x = -0.75.
+    x = torch.linspace(-3, 3, 6001)
+    y = GELU()(x)
+    assert -0.18 < y.min() < -0.16
+    assert abs(x[y.argmin()].item() + 0.75) < 0.05
