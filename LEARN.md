@@ -356,3 +356,40 @@ Without tying, the head adds another 38,597,376, giving 163,037,184. With `qkv_b
 3. Where do the 124M parameters live? (Which part is largest: embeddings, attention, or feed-forward across the 12 blocks?)
 
 **Break it on purpose.** Delete the `self.out_head.weight = self.emb.tok_emb.weight` line. The model still runs, but `test_output_head_is_tied_to_token_embedding` and `test_parameter_count_matches_gpt2_small` fail (163M parameters), and the logits no longer match the reference test, whose head we tie by hand. Or remove `final_norm` from `forward` and watch the logits comparison fail.
+## 12. Loading the OpenAI GPT-2 weights (`model/load_weights.py`)
+
+**What it does.** `download_gpt2()` fetches OpenAI's released GPT-2 small checkpoint (548,105,171 bytes, hosted as `model.safetensors` in the `openai-community/gpt2` repo on Hugging Face) into `weights/gpt2/`. `load_gpt2_weights(model)` copies those 160 tensors into our `GPTModel`. After that the model is the real GPT-2.
+
+**Why it is designed this way.**
+- **Pinned and verified.** The URL contains an exact repo commit (`607a30d7...`) and we check the file's SHA-256 (`248dfc39...`) against a value recorded from the Hub API. A changed upstream file or a corrupted download is rejected, not silently loaded. This is the habit to have for any file you download and then execute or load.
+- **Safe on failure.** Bytes go to `model.safetensors.part` and are renamed only after the hash matches. A dropped connection cannot leave a half-file that looks complete. The download is also **resumable** (HTTP `Range` request for the missing bytes, also across runs) and retries after connection errors. `test_download_*` exercises resume, a mid-stream drop, a corrupt file and a valid file already present, against a fake server.
+- **safetensors** is a plain tensor container (JSON header plus raw bytes). Unlike a pickle-based `.pt` file, loading it cannot run arbitrary code.
+- **Two layout differences** between OpenAI's file and our model:
+  1. OpenAI's layers are `Conv1D` with weight shape `(in, out)`. `nn.Linear` wants `(out, in)`, so **every matrix is transposed**.
+  2. q, k, v are stored as one fused matrix `c_attn` of shape `(768, 2304)`. We have three separate `Linear` layers, so we split along the output axis: columns `[0:768]` are q, `[768:1536]` k, `[1536:2304]` v.
+- **`copy_` into existing parameters** (not replacing the `Parameter` objects), so the tie between `tok_emb` and `out_head` survives. The OpenAI file has no separate output head: `wte` serves as both.
+- **Strict checks:** every tensor is shape-checked; a model with more layers than the file raises `KeyError`; one with fewer layers raises `ValueError` ("not used") rather than loading half a network. `h.N.attn.bias` is a stored causal-mask buffer that we do not need (we build the mask on the fly).
+- The tests compare against the reference's **own** `load_weights_into_gpt` (extracted from its source with `ast`, because that file imports tensorflow). A different implementation of the same mapping must give the same logits.
+
+**Shapes: checkpoint -> our model** (`D=768`):
+
+| Checkpoint tensor | Shape | Goes to | Our shape |
+|---|---|---|---|
+| `wte.weight` | `(50257, 768)` | `emb.tok_emb.weight` (and `out_head.weight`, tied) | `(50257, 768)` |
+| `wpe.weight` | `(1024, 768)` | `emb.pos_emb.weight` | `(1024, 768)` |
+| `h.i.attn.c_attn.weight` | `(768, 2304)` | split into 3, each `.T` -> `att.W_query / W_key / W_value.weight` | `(768, 768)` each |
+| `h.i.attn.c_attn.bias` | `(2304,)` | split into 3 -> `W_query / W_key / W_value.bias` | `(768,)` each |
+| `h.i.attn.c_proj.weight` | `(768, 768)` | `.T` -> `att.out_proj.weight` | `(768, 768)` |
+| `h.i.mlp.c_fc.weight` | `(768, 3072)` | `.T` -> `ff.layers[0].weight` | `(3072, 768)` |
+| `h.i.mlp.c_proj.weight` | `(3072, 768)` | `.T` -> `ff.layers[2].weight` | `(768, 3072)` |
+| `h.i.ln_1.weight` / `.bias` | `(768,)` | `norm1.scale` / `norm1.shift` | `(768,)` |
+| `ln_f.weight` / `.bias` | `(768,)` | `final_norm.scale` / `.shift` | `(768,)` |
+
+160 tensors in total: 13 per block x 12 blocks (including the ignored `attn.bias`) plus `wte`, `wpe`, `ln_f.weight`, `ln_f.bias`.
+
+**Questions you should be able to answer.**
+1. Why do we check a SHA-256 and pin a commit, rather than just downloading `main`? What does the `.part` file and rename protect against?
+2. Why must the weights be transposed, and why is there no shape error if you forget it for `W_query`, `W_key`, `W_value`, `out_proj` (but there is for the feed-forward matrices)?
+3. How is the fused `c_attn` split into q, k and v, and why would swapping k and v still run without any error?
+
+**Break it on purpose.** In `load_gpt2_weights`, change `put(lin.weight, w.T)` to `put(lin.weight, w)`. Nothing raises, because the matrices are square, but `test_loader_matches_reference_loader_on_synthetic_checkpoint` and `test_loader_splits_and_transposes_qkv_correctly` fail (checked). This is the dangerous kind of bug: silent, with plausible-looking output shapes. With real weights, the generated text would turn to nonsense.
