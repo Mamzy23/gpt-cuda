@@ -393,3 +393,49 @@ Without tying, the head adds another 38,597,376, giving 163,037,184. With `qkv_b
 3. How is the fused `c_attn` split into q, k and v, and why would swapping k and v still run without any error?
 
 **Break it on purpose.** In `load_gpt2_weights`, change `put(lin.weight, w.T)` to `put(lin.weight, w)`. Nothing raises, because the matrices are square, but `test_loader_matches_reference_loader_on_synthetic_checkpoint` and `test_loader_splits_and_transposes_qkv_correctly` fail (checked). This is the dangerous kind of bug: silent, with plausible-looking output shapes. With real weights, the generated text would turn to nonsense.
+## 13. Text generation (`model/generate.py`)
+
+**What it does.** Extends a prompt one token at a time. Each step: run the model on the text so far, take the scores of the **last position only** (`logits[:, -1, :]`, shape `(B, vocab)`), choose one token, append it, repeat. `generate_text(model, "prompt")` wraps tokenizer, loop and decoder.
+
+**Why it is designed this way.**
+- The model predicts "the next token" at every position, but only the last position's prediction is new information. The earlier ones just re-predict tokens we already have.
+- **Choosing the token** is a separate decision from the model:
+  - `temperature = 0` is *greedy*: always the highest score. Deterministic, which is what lets us compare against the reference exactly.
+  - `temperature > 0` samples from `softmax(logits / temperature)`. Dividing by a small `T` sharpens the distribution (towards greedy), a large `T` flattens it (towards uniform random).
+  - `top_k` first throws away everything except the `k` best tokens (sets them to `-inf`), so a rare nonsense token can never be sampled however hot the temperature.
+- **Context cropping:** the position table has 1024 rows, so each step feeds only the last `context_length` tokens (`ids[:, -context_length:]`). Longer prompts still work; the model just cannot see the oldest tokens.
+- **No KV cache** on purpose: every step re-runs the full forward pass over the whole window. That is wasteful (a cache would avoid recomputing old keys and values) but simple and obviously correct, and it makes generation a clean full-model benchmark for the kernels later. This is a speed limitation, not a correctness one.
+- `eos_id` stops when `<|endoftext|>` appears; finished rows in a batch keep emitting it. A seeded `torch.Generator` makes sampling reproducible.
+- `model.eval()` is called inside, so dropout can never leak into generation.
+
+**Shapes** (one step, batch `B`, current length `T`):
+
+| Step | Tensor | Shape |
+|---|---|---|
+| prompt / running sequence | `ids` | `(B, T)` |
+| crop to context | `window` | `(B, min(T, 1024))` |
+| model | logits for every position | `(B, T', 50257)` |
+| last position only | `logits[:, -1, :]` | `(B, 50257)` |
+| top-k, temperature, softmax | `probs` | `(B, 50257)` |
+| argmax or `multinomial` | `next_id` | `(B, 1)` |
+| `cat` | new `ids` | `(B, T+1)` |
+
+**Temperature and top-k, with numbers.** Logits `[2, 1, 0, -1]` for four tokens (this is the stub used in the tests):
+
+| Setting | P(token 0) | P(token 1) | P(token 2) | P(token 3) |
+|---|---|---|---|---|
+| `T = 0.1` | 1.000 | 0.000 | 0.000 | 0.000 |
+| `T = 0.5` | 0.865 | 0.117 | 0.016 | 0.002 |
+| `T = 1` | 0.644 | 0.237 | 0.087 | 0.032 |
+| `T = 2` | 0.455 | 0.276 | 0.167 | 0.102 |
+| `T = 10` | 0.289 | 0.261 | 0.236 | 0.214 |
+| `T = 1`, `top_k = 2` | 0.731 | 0.269 | 0 | 0 |
+
+`test_sampling_frequencies_match_softmax_probabilities` draws 4,000 samples and checks they match the `T = 1` row within 0.03.
+
+**Questions you should be able to answer.**
+1. Why do we use only `logits[:, -1, :]` when the model returns logits for all `T` positions?
+2. What does temperature do to the probabilities, and what does `top_k` add that temperature alone cannot do?
+3. Each step re-runs the model on the whole text. What does a KV cache save, and why does the cost per generated token grow with the length of the text here?
+
+**Break it on purpose.** Change `logits[:, -1, :]` to `logits[:, 0, :]`. The code runs, but every step predicts from the first position, so the output is the same token repeated, and `test_greedy_matches_reference_generate` fails. Or delete `ids[:, -context_length:]` and give a prompt longer than 1024 tokens: the position-embedding check raises `ValueError`.
