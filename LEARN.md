@@ -25,4 +25,24 @@ The idea of BPE: start with the 256 possible bytes as the alphabet. Repeatedly f
 2. Why does `" world"` (with a space) have a different id from `"world"`, and why is that useful?
 3. Why does tiktoken refuse `<|endoftext|>` in the input by default, and why do we explicitly allow it?
 
-**Break it on purpose.** In `encode`, remove `allowed_special={END_OF_TEXT}` and run `tok.encode("a<|endoftext|>b")`. Read the error and explain why tiktoken raises it. Then try a text of only `"🙂"` and print `len(ids)`: one character, several tokens. Why?
+**Break it on purpose.** In `encode`, remove `allowed_special={END_OF_TEXT}` and run `tok.encode("a<|endoftext|>b")`. Read the error and explain why tiktoken raises it. Then try a text of only `"🙂"` and print `len(ids)`: one character, more than one token (I checked: 2 ids). Why?
+
+## 2. Sliding-window dataloader (`model/dataloader.py`)
+
+**What it does.** Turns one long list of token ids into training pairs `(x, y)`. `x` is a window of `max_length` ids and `y` is the same window shifted one token to the right, so `y[t]` is the token that follows `x[t]`. `stride` is how far the window moves between samples. `create_dataloader` tokenizes text and batches the pairs.
+
+**Why it is designed this way.**
+- Predicting the next token at *every* position gives `max_length` training signals from one window, not just one.
+- The whole corpus is stored once as a single `int64` tensor, and each sample is a slice (a view). Overlapping windows (`stride < max_length`) cost no extra memory.
+- `int64` because `nn.Embedding` and `cross_entropy` need `Long` indices.
+- The window count is `(N - max_length - 1) // stride + 1`. The `- 1` is there because the last window needs one extra token for its final target. Too-short input raises `ValueError` instead of silently giving an empty dataset.
+- `stride == max_length` gives disjoint windows (no token is seen twice per epoch). Smaller strides give overlap, which means more samples but more repetition.
+
+**Shapes.** `GPTDataset[i]`: `x` and `y`, both `(max_length,)`, dtype `int64`. One batch from the `DataLoader`: `x` and `y`, both `(batch_size, max_length)`.
+
+**Questions you should be able to answer.**
+1. With 1,000 tokens, `max_length=4`, `stride=4`, how many samples are there? Why not 250?
+2. Why is `y` a shifted copy of `x` and not, say, a single label per window?
+3. What is the trade-off between `stride=1` and `stride=max_length`?
+
+**Break it on purpose.** In `__getitem__`, change `y`'s slice to `start : start + max_length` (no shift). The tests will fail. Then think about what a model trained like that would learn (hint: the answer is in its input).
