@@ -60,3 +60,69 @@ class SelfAttention(nn.Module):
         # Each output is a weighted average of the value vectors.
         out = weights @ v  # (B, T, d_out)
         return (out, weights) if return_weights else out
+
+
+class MultiHeadAttention(nn.Module):
+    """Causal multi-head self-attention, as in GPT-2.
+
+    Instead of one attention with d_out-wide vectors, run `num_heads` attentions in
+    parallel, each on its own head_dim = d_out / num_heads slice. Different heads can
+    learn different relations (e.g. "previous word", "matching bracket") at the same
+    total cost as one big head. Their outputs are concatenated and mixed by out_proj.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_out: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        qkv_bias: bool = False,
+    ) -> None:
+        super().__init__()
+        if d_out % num_heads != 0:
+            raise ValueError(f"d_out ({d_out}) must be divisible by num_heads ({num_heads})")
+        self.d_out = d_out
+        self.num_heads = num_heads
+        self.head_dim = d_out // num_heads
+        # One Linear per role, each producing ALL heads at once: its d_out outputs are
+        # num_heads consecutive blocks of head_dim. Same names as the reference.
+        self.W_query = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.W_key = nn.Linear(d_in, d_out, bias=qkv_bias)
+        self.W_value = nn.Linear(d_in, d_out, bias=qkv_bias)
+        # Mixes information across heads after they are concatenated.
+        self.out_proj = nn.Linear(d_out, d_out)
+        # Dropout on the attention weights (a GPT-2 regularizer). Off in eval mode.
+        self.dropout = nn.Dropout(dropout)
+
+    def _split_heads(self, t: torch.Tensor) -> torch.Tensor:
+        B, T, _ = t.shape
+        # (B, T, d_out) -> (B, T, H, hd): cut the last dim into H blocks (no copy).
+        # -> (B, H, T, hd): heads next to the batch dim so matmul treats each head
+        # as its own independent problem.
+        return t.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor, return_weights: bool = False):
+        B, T, _ = x.shape  # x: (B, T, d_in)
+        q = self._split_heads(self.W_query(x))  # (B, H, T, hd)
+        k = self._split_heads(self.W_key(x))  # (B, H, T, hd)
+        v = self._split_heads(self.W_value(x))  # (B, H, T, hd)
+
+        # Per-head score matrix. Each of the B*H problems is exactly entry 4's.
+        scores = q @ k.transpose(-2, -1)  # (B, H, T, T)
+        # Scale by sqrt(head_dim), the width of ONE head's dot product (not d_out).
+        scores = scores / self.head_dim**0.5
+
+        # Causal mask, as in entry 5; (T, T) broadcasts over B and H.
+        future = torch.triu(torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=1)
+        scores = scores.masked_fill(future, float("-inf"))
+
+        weights = torch.softmax(scores, dim=-1)  # (B, H, T, T)
+        weights = self.dropout(weights)
+
+        ctx = weights @ v  # (B, H, T, hd)
+        # Undo the split: (B, H, T, hd) -> (B, T, H, hd) -> (B, T, d_out).
+        # transpose leaves memory non-contiguous, so reshape has to copy here.
+        ctx = ctx.transpose(1, 2).reshape(B, T, self.d_out)
+        out = self.out_proj(ctx)  # (B, T, d_out)
+        return (out, weights) if return_weights else out

@@ -22,3 +22,18 @@
 - Student has not yet answered the LEARN.md questions for entries 1-3.
 
 **Next goal:** step 3, self-attention with causal mask and multi-head attention (`model/attention.py`).
+## Session 3 (2026-12-04)
+**Done**
+- Step 3 in three commits, each with tests and a LEARN.md entry (4, 5, 6):
+  - (a) `SelfAttention`: single head, unmasked.
+  - (b) `causal=True` mask on `SelfAttention`.
+  - (c) `MultiHeadAttention`: always causal, with `out_proj` and attention dropout.
+- All in `model/attention.py`, deliberately unfused (full `(B, H, T, T)` scores in memory). It is the baseline for the CUDA attention kernel.
+- Tests in `tests/test_attention.py` compare against: the reference `MultiHeadAttention` (copied weights; for one head the reference's mask is zeroed and `out_proj` set to identity), `F.scaled_dot_product_attention`, brute-force Python loops, and a per-head check against `SelfAttention`. Tolerance `atol=rtol=1e-5` (float32).
+- `pytest`: 45 passed (CPU).
+
+**Broken / open**
+- Nothing broken. Not tested yet: attention dropout in train mode is only checked for "zeroes some weights", not against the reference. No GPU, so no timing numbers exist yet.
+- Student has not yet answered the LEARN.md questions for entries 1-6.
+
+**Next goal:** step 4, the full GPT-2 model (LayerNorm, GELU feed-forward, residual blocks) in `model/gpt.py`.

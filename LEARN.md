@@ -157,3 +157,45 @@ The full weight matrix for that run (row `i` = token `i`, column `j` = token it 
 3. If you change token 5 of an input, which output positions can change? Which cannot? (Test: `test_output_does_not_depend_on_future_tokens`.)
 
 **Break it on purpose.** Set `causal=False` in the test above (or delete the `masked_fill`). `test_output_does_not_depend_on_future_tokens` and `test_causal_weights_are_lower_triangular` fail. Then try the "mask after softmax" bug: replace the masked fill with `weights = weights.masked_fill(future, 0)` after the softmax and print `w.sum(-1)`. The rows no longer sum to 1.
+## 6. Multi-head attention (`model/attention.py`, class `MultiHeadAttention`)
+
+**What it does.** Runs `num_heads` causal attentions side by side, each on its own `head_dim = d_out / num_heads` slice of the query/key/value vectors, concatenates their outputs and mixes them with a final linear layer (`out_proj`). For GPT-2 124M: `d_out = 768`, `num_heads = 12`, `head_dim = 64`.
+
+**Why it is designed this way.**
+- One head produces one weighted average per token, so it can only express one kind of relation at a time. With 12 heads, each can specialize (the previous token, a related noun, punctuation, ...), at the same cost as one 768-wide head, because the 12 heads split the 768 numbers instead of repeating them.
+- The split is done with a `view` on the output of ONE `Linear` per role (not 12 small `Linear` layers). Output columns `h*64 : (h+1)*64` belong to head `h`. `test_each_head_equals_a_single_head_on_its_slice` verifies exactly that against entry 5's single head.
+- The `transpose(1, 2)` moves the head axis next to the batch axis, so a matmul treats `(B, H)` as batch dims: `B*H` independent small attention problems.
+- The scale is `sqrt(head_dim)` (64), not `sqrt(d_out)`, because one score is a dot product of `head_dim` numbers.
+- `out_proj` lets information from different heads mix. Without it the heads would stay in separate columns of the output forever.
+- Dropout on the attention weights is a GPT-2 regularizer. It is off in `eval()`.
+- Still unfused on purpose: the `(B, H, T, T)` score tensor is fully materialized. For GPT-2 at `T=1024` that is `12 * 1024 * 1024 = 12.6M` floats per sequence per layer, which is the memory traffic the CUDA kernel is meant to remove. This is the baseline.
+
+**Shapes** (real run, GPT-2 size: `B=2, T=10, d_in=d_out=768, H=12, hd=64`):
+
+| Step | Tensor | Shape |
+|---|---|---|
+| input | `x` | `(B, T, d_in)` = `(2, 10, 768)` |
+| `W_query(x)` (same for k, v) | all heads together | `(B, T, d_out)` = `(2, 10, 768)` |
+| `view` + `transpose(1, 2)` | split into heads | `(B, H, T, hd)` = `(2, 12, 10, 64)` |
+| `q @ k.transpose(-2, -1)` | scores, one `T x T` per head | `(B, H, T, T)` = `(2, 12, 10, 10)` |
+| mask, `/ sqrt(hd)`, softmax(dim=-1), dropout | weights | `(2, 12, 10, 10)` |
+| `weights @ v` | per-head context | `(B, H, T, hd)` = `(2, 12, 10, 64)` |
+| `transpose(1, 2)` + `reshape` | heads concatenated | `(B, T, d_out)` = `(2, 10, 768)` |
+| `out_proj` | module output | `(2, 10, 768)` |
+
+Parameters at 768/12 heads: `4 * 768 * 768 + 768 = 2,360,064` (q, k, v, out matrices, plus the `out_proj` bias; `qkv_bias=False`). The output shape equals the input shape, so blocks can be stacked.
+
+**The softmax here, step by step.** It is exactly the softmax from entries 4 and 5, just applied to every row of every head at once. `scores` has `B * H * T = 2 * 12 * 10 = 240` rows of length `T`, and `softmax(dim=-1)` treats each row on its own:
+1. take one row of scaled scores (with `-inf` in the future cells);
+2. subtract that row's max;
+3. `exp` every cell (the `-inf` cells give 0);
+4. divide by the row's sum.
+
+Rows never interact, which is also why a GPU kernel can give each row to its own warp or block. The dimension to get right is `-1`. In a `(B, H, T, T)` tensor, `dim=-2` would normalize over the *queries* instead of the keys.
+
+**Questions you should be able to answer.**
+1. Walk through the shapes from `(B, T, 768)` to `(B, 12, T, 64)` and back. Why `transpose(1, 2)` before the matmul, and why does the way back need `reshape` (or `contiguous().view`) and not just `view`?
+2. 12 heads of 64 vs one head of 768: what is the same, what differs, in parameter count and in what the model can express?
+3. What would break if the scale were `sqrt(d_out)` instead of `sqrt(head_dim)`? Would any test catch it?
+
+**Break it on purpose.** In `_split_heads`, replace `.view(B, T, H, hd).transpose(1, 2)` with `.view(B, H, T, hd)` (no transpose). The code still runs and the shapes are right, but the head slices are now scrambled across tokens. `test_each_head_equals_a_single_head_on_its_slice` and the reference comparison both fail. This is the classic silent shape bug, and it is the reason the tests compare values and not only shapes.
