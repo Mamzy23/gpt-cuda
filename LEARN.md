@@ -199,3 +199,34 @@ Rows never interact, which is also why a GPU kernel can give each row to its own
 3. What would break if the scale were `sqrt(d_out)` instead of `sqrt(head_dim)`? Would any test catch it?
 
 **Break it on purpose.** In `_split_heads`, replace `.view(B, T, H, hd).transpose(1, 2)` with `.view(B, H, T, hd)` (no transpose). The code still runs and the shapes are right, but the head slices are now scrambled across tokens. `test_each_head_equals_a_single_head_on_its_slice` and the reference comparison both fail. This is the classic silent shape bug, and it is the reason the tests compare values and not only shapes.
+## 7. LayerNorm (`model/layers.py`, class `LayerNorm`)
+
+**What it does.** For every token separately, takes its `D` numbers, shifts them to mean 0, scales them to variance 1, then applies a learned per-feature gain (`scale`) and offset (`shift`). Output shape equals input shape.
+
+**Why it is designed this way.**
+- A transformer multiplies activations through many layers. Without re-centring, their size drifts and training becomes unstable. LayerNorm resets each token's scale on every pass.
+- Statistics are taken over the **last dim only** (the `D` features of one token). Nothing is shared between tokens or sequences, so a batch of 1 at generation time behaves exactly like a batch of 32 in training. (BatchNorm would not.)
+- `var(unbiased=False)` divides by `D`, not `D-1`. We normalize these exact numbers, we are not estimating a population variance. GPT-2 uses the biased one, and `nn.LayerNorm` does too. `test_layernorm_unbiased_variance_would_differ` guards this.
+- `eps = 1e-5` goes **inside** the square root, so a constant vector (variance 0) gives `shift` instead of `nan`.
+- `scale` and `shift` start at 1 and 0 (identity) and are learned, so the network can undo the normalization where that is useful.
+- Unfused on purpose: mean, var, subtract, divide, scale, shift are separate passes over the data. The CUDA kernel in step 7 fuses them into one read of `x`, with a warp-shuffle reduction for mean and variance. This is the baseline.
+
+**Shapes.** `x: (B, T, D)` -> `mean: (B, T, 1)`, `var: (B, T, 1)` -> `x_hat: (B, T, D)` -> output `(B, T, D)`. `scale`, `shift`: `(D,)`, broadcast over `B` and `T`. Parameters: `2 * D` = 1,536 for `D=768`.
+
+**Worked example** (one token, `D=4`, `x = [2, 4, 6, 8]`, `scale=1`, `shift=0`):
+
+| Step | Value |
+|---|---|
+| mean | `5` |
+| variance (divide by `D`) | `((-3)^2 + (-1)^2 + 1^2 + 3^2) / 4 = 5` (the unbiased `D-1` version would give 6.667) |
+| `sqrt(var + eps)` | `2.236` |
+| `(x - mean) / that` | `[-1.342, -0.447, 0.447, 1.342]` |
+
+Real run on `x ~ 3*randn + 2`, shape `(2, 10, 768)`: input token had mean 2.19 and std 3.08. Output token has mean 3e-8 and std 0.9999995, same shape `(2, 10, 768)`.
+
+**Questions you should be able to answer.**
+1. Over which dimension are the mean and variance computed, and why is it not over the batch?
+2. Why is `eps` needed, and what is the output when all `D` inputs are equal?
+3. LayerNorm output always has mean 0 and variance 1 before `scale`/`shift`. Why is it still useful to add the learned `scale` and `shift`?
+
+**Break it on purpose.** Change `dim=-1` to `dim=0` in both `mean` and `var` (normalizing over the batch). Shapes still work, but `test_layernorm_tokens_are_independent` and the comparison tests fail. Or remove `+ self.eps` and run `test_layernorm_constant_vector_gives_shift_not_nan`.
