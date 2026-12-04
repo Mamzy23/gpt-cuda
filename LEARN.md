@@ -393,6 +393,12 @@ Without tying, the head adds another 38,597,376, giving 163,037,184. With `qkv_b
 3. How is the fused `c_attn` split into q, k and v, and why would swapping k and v still run without any error?
 
 **Break it on purpose.** In `load_gpt2_weights`, change `put(lin.weight, w.T)` to `put(lin.weight, w)`. Nothing raises, because the matrices are square, but `test_loader_matches_reference_loader_on_synthetic_checkpoint` and `test_loader_splits_and_transposes_qkv_correctly` fail (checked). This is the dangerous kind of bug: silent, with plausible-looking output shapes. With real weights, the generated text would turn to nonsense.
+**Result with the real weights** (file downloaded, SHA-256 `248dfc39...a707` checked twice: by our code and independently with `Get-FileHash`):
+- Max absolute difference between our logits and the reference model's (loaded with the reference's own loader) on a 9-token prompt: **6.1e-5**, on logits of magnitude up to about 167. The argmax of every position is identical.
+- Greedy continuation of "Every effort moves you" (20 tokens) is token-for-token identical to the reference's `generate_text_simple`.
+- Cross-entropy on 256 tokens of the-verdict: **4.05 nats**, against 10.83 (`ln 50257`) for a model that knows nothing. (This is one short text, a sanity check and not an evaluation.)
+- Caveat: the file is OpenAI's checkpoint as republished on Hugging Face, and the "reference" is the book's loader applied to the same file. This shows our model and loader agree with the reference. It does not independently check the checkpoint against OpenAI's original TensorFlow files, which we cannot load here.
+
 ## 13. Text generation (`model/generate.py`)
 
 **What it does.** Extends a prompt one token at a time. Each step: run the model on the text so far, take the scores of the **last position only** (`logits[:, -1, :]`, shape `(B, vocab)`), choose one token, append it, repeat. `generate_text(model, "prompt")` wraps tokenizer, loop and decoder.
@@ -439,3 +445,25 @@ Without tying, the head adds another 38,597,376, giving 163,037,184. With `qkv_b
 3. Each step re-runs the model on the whole text. What does a KV cache save, and why does the cost per generated token grow with the length of the text here?
 
 **Break it on purpose.** Change `logits[:, -1, :]` to `logits[:, 0, :]`. The code runs, but every step predicts from the first position, so the output is the same token repeated, and `test_greedy_matches_reference_generate` fails. Or delete `ids[:, -context_length:]` and give a prompt longer than 1024 tokens: the position-embedding check raises `ValueError`.
+
+**Real output** (GPT-2 small, our code, CPU, about 5.5 s for 30 tokens with no KV cache):
+
+```
+greedy, "Every effort moves you":
+  Every effort moves you forward.
+
+  The first step is to understand the importance of your work.
+
+  The second step is to understand the importance of your work.
+
+greedy, "The capital of France is":
+  The capital of France is the capital of the French Republic, and the capital of the
+  French Republic is the capital of the French Republic. ...
+
+T=0.8, top_k=40, seed=123, "Every effort moves you":
+  Every effort moves you toward finding an ideal life. You don't have to worry about how
+  much money you can make, what your favorite movie is, or what type of music you want
+  to hear, but you must make
+```
+
+Greedy decoding is fluent but repeats itself (the second sentence copies the first) and the France answer is a loop. This is a known weakness of always taking the top token, and it is why sampling with temperature and top-k exists. The model is small (124M), so factual answers are unreliable. With a fixed seed, the sampled text is reproducible.

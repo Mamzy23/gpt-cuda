@@ -37,3 +37,22 @@
 - Student has not yet answered the LEARN.md questions for entries 1-6.
 
 **Next goal:** step 4, the full GPT-2 model (LayerNorm, GELU feed-forward, residual blocks) in `model/gpt.py`.
+## Session 4 (2026-12-04)
+**Done**
+- Step 4, one commit per component, each with tests and a LEARN.md entry: LayerNorm (7), GELU (8), FeedForward (9), TransformerBlock (10), full `GPTModel` (11). Parameter count test: **124,439,808** (output head tied to token embedding), rebuilt independently by formula.
+- Step 5:
+  - `model/load_weights.py`: download of OpenAI GPT-2 small from the pinned Hugging Face commit `607a30d7...`, SHA-256 verified (`248dfc39...`), resumable, written to `weights/gpt2/` (git-ignored); loader maps the checkpoint (transpose, split fused qkv, tied head). LEARN entry 12.
+  - `model/generate.py`: greedy / temperature / top-k, context cropping, eos. LEARN entry 13.
+- Verified with the real weights: logits match the reference loader's model (max abs diff 6.1e-5), greedy text identical to the reference, loss 4.05 vs 10.83 chance, generated text is coherent English.
+- `pytest`: 107 passed (CPU), after downloading the weights. Without the weights file, 4 tests skip.
+- Housekeeping commit: stripped a UTF-8 BOM that PowerShell had written into 4 files (2 more were never committed with one).
+
+**Broken / open**
+- Nothing broken. The first LOG/LEARN state for step 4 was written after a dropped connection; git log was checked and no half-finished commit existed.
+- New dependency: `safetensors` (installed with pip into `.venv`; there is no requirements file yet).
+- The 4 real-weight tests need `weights/gpt2/model.safetensors` (about 548 MB, not in git). Run `python -c "from model.load_weights import download_gpt2; download_gpt2()"`. It took about 15 min here at roughly 200 KB/s to 1 MB/s.
+- Checked against the reference only through the book's loader on the HF copy of the checkpoint, not against OpenAI's original TF files.
+- Generation re-runs the whole window each step (no KV cache): about 5.5 s for 30 tokens on CPU. Deliberate.
+- Student has not yet answered the LEARN.md questions for entries 1 to 13.
+
+**Next goal:** step 6, profile the model on CPU (`bench/`) to find the slowest operations and decide which ones the CUDA kernels should target.
