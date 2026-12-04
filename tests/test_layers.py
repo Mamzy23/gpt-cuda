@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from model.layers import GELU, LayerNorm
+from model.layers import GELU, FeedForward, LayerNorm
 
 REF_GPT = Path(__file__).parents[1] / "reference/ch04/01_main-chapter-code/gpt.py"
 ATOL = 1e-5
@@ -144,3 +144,49 @@ def test_gelu_is_not_relu_it_dips_below_zero():
     y = GELU()(x)
     assert -0.18 < y.min() < -0.16
     assert abs(x[y.argmin()].item() + 0.75) < 0.05
+
+# ---------------------------------------------------------------- FeedForward
+
+
+def test_feedforward_shapes_and_hidden_width():
+    ff = FeedForward(64)
+    x = torch.randn(2, 5, 64)
+    hidden = ff.layers[0](x)
+    assert hidden.shape == (2, 5, 256)  # 4 * D
+    assert ff(x).shape == (2, 5, 64)
+
+
+def test_feedforward_matches_manual_matrix_math():
+    torch.manual_seed(0)
+    ff = FeedForward(16)
+    x = torch.randn(2, 3, 16)
+    l1, l2 = ff.layers[0], ff.layers[2]
+    h = x @ l1.weight.T + l1.bias  # (2, 3, 64)
+    h = GELU()(h)
+    expected = h @ l2.weight.T + l2.bias  # (2, 3, 16)
+    torch.testing.assert_close(ff(x), expected, atol=ATOL, rtol=ATOL)
+
+
+def test_feedforward_matches_reference():
+    torch.manual_seed(1)
+    ours = FeedForward(32)
+    ref = load_reference().FeedForward({"emb_dim": 32})
+    ref.load_state_dict(ours.state_dict())
+    x = torch.randn(3, 6, 32)
+    torch.testing.assert_close(ours(x), ref(x), atol=ATOL, rtol=ATOL)
+
+
+def test_feedforward_acts_on_each_token_independently():
+    """No mixing between positions: changing token 2 must leave the others unchanged."""
+    torch.manual_seed(2)
+    ff = FeedForward(32)
+    x = torch.randn(1, 5, 32)
+    x2 = x.clone()
+    x2[:, 2] = torch.randn(32)
+    others = [0, 1, 3, 4]
+    torch.testing.assert_close(ff(x)[:, others], ff(x2)[:, others], atol=0, rtol=0)
+
+
+def test_feedforward_parameter_count_gpt2_small():
+    n = sum(p.numel() for p in FeedForward(768).parameters())
+    assert n == 768 * 3072 + 3072 + 3072 * 768 + 768 == 4_722_432
