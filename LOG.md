@@ -45,10 +45,10 @@
   - `model/generate.py`: greedy / temperature / top-k, context cropping, eos. LEARN entry 13.
 - Verified with the real weights: logits match the reference loader's model (max abs diff 6.1e-5), greedy text identical to the reference, loss 4.05 vs 10.83 chance, generated text is coherent English.
 - `pytest`: 107 passed (CPU), after downloading the weights. Without the weights file, 4 tests skip.
-- Housekeeping commit: stripped a UTF-8 BOM that PowerShell had written into 4 files (2 more were never committed with one).
+- Housekeeping commit: stripped a UTF-8 BOM that PowerShell's Set-Content -Encoding utf8 had written into 4 committed files. Two uncommitted files (load_weights.py, 	est_generate.py) had it too and were fixed before their first commit.
 
 **Broken / open**
-- Nothing broken. The first LOG/LEARN state for step 4 was written after a dropped connection; git log was checked and no half-finished commit existed.
+- Nothing broken. The connection dropped before commit 6; git log and git status showed a clean tree with step 4 complete, so work resumed from there.
 - New dependency: `safetensors` (installed with pip into `.venv`; there is no requirements file yet).
 - The 4 real-weight tests need `weights/gpt2/model.safetensors` (about 548 MB, not in git). Run `python -c "from model.load_weights import download_gpt2; download_gpt2()"`. It took about 15 min here at roughly 200 KB/s to 1 MB/s.
 - Checked against the reference only through the book's loader on the HF copy of the checkpoint, not against OpenAI's original TF files.
