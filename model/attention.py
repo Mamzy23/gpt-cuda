@@ -1,4 +1,4 @@
-﻿"""Self-attention, written the plain, unfused way.
+"""Self-attention, written the plain, unfused way.
 
 This file is the PyTorch BASELINE that the CUDA kernels are later compared with,
 so it deliberately does each step as a separate tensor operation and

@@ -1,4 +1,4 @@
-﻿"""Small building blocks of the GPT-2 transformer: LayerNorm, GELU, FeedForward.
+"""Small building blocks of the GPT-2 transformer: LayerNorm, GELU, FeedForward.
 
 All written the plain, unfused way (one tensor op per line). LayerNorm in particular
 is the baseline for the fused CUDA kernel later.

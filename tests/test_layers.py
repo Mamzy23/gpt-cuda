@@ -1,4 +1,4 @@
-﻿import importlib.util
+import importlib.util
 import math
 from pathlib import Path
 
