@@ -287,3 +287,32 @@ Parameters: `768*3072 + 3072 + 3072*768 + 768 = 4,722,432`. `nn.Linear` stores i
 3. Where are most of a transformer block's parameters, and what does that say about where a speed-up would pay off most (as a matmul), compared with LayerNorm (no matmul)?
 
 **Break it on purpose.** Replace `GELU()` with `nn.Identity()` in `layers`. The shape test passes, but `test_feedforward_matches_manual_matrix_math` and the reference test fail. Then show on paper (or numerically) that `W2 @ (W1 @ x)` equals a single matrix `(W2 @ W1) @ x`: two linear layers without an activation are one linear layer.
+## 10. Transformer block with residual connections (`model/block.py`)
+
+**What it does.** One layer of GPT-2: `x -> x + Attn(LN(x)) -> x + FFN(LN(x))`. Attention lets tokens exchange information, the feed-forward layer then computes on each token, and each is wrapped in "LayerNorm first, add the input back afterwards". Output shape equals input shape, so 12 of them stack.
+
+**Why it is designed this way.**
+- **Residual (shortcut) connection** `x + f(x)`: the signal, and the gradient on the way back, have a direct path around each sub-layer. Each sub-layer only learns a *correction* to `x`. Without it, a deep stack is very hard to train. Measured on a toy 12-block stack (`D=128`, untrained, loss = mean of squared outputs): the gradient norm of `W_query` was `5.5e-2` (block 0) and `3.7e-2` (block 11) with shortcuts, but `7.5e-5` (block 0) and `4.3e-8` (block 11) without them. That is 3 to 6 orders of magnitude smaller. This is one toy run, not a proof, but it shows the effect.
+- **Pre-LN** (LayerNorm *inside* the branch, before the sub-layer): GPT-2's layout. The shortcut path stays an untouched identity, which keeps training stable. The original Transformer normalized after the addition.
+- Dropout is applied to each sub-layer's output right before the addition (`drop_shortcut`), as in GPT-2 and the reference. It does nothing in `eval()`.
+- The block takes plain arguments (`emb_dim, n_heads, drop_rate, qkv_bias`) rather than a config dict, so it does not depend on the model file. Attribute names (`att`, `ff`, `norm1`, `norm2`) match the reference.
+
+**Shapes** (`B=2, T=5, D=768`, 12 heads):
+
+| Step | Tensor | Shape |
+|---|---|---|
+| input | `x` | `(2, 5, 768)` |
+| `norm1(x)` | normalized | `(2, 5, 768)` |
+| `att(...)` | attention output (internally `(B, 12, T, T)` weights) | `(2, 5, 768)` |
+| `x + drop(att(...))` | after first residual | `(2, 5, 768)` |
+| `norm2` -> `ff` (internally `(2, 5, 3072)`) | feed-forward output | `(2, 5, 768)` |
+| `x + drop(ff(...))` | block output | `(2, 5, 768)` |
+
+Parameters for GPT-2 small: `norm1` 1,536 + attention 2,362,368 + `norm2` 1,536 + feed-forward 4,722,432 = **7,087,872**. `test_block_parameter_count_gpt2_small` checks this.
+
+**Questions you should be able to answer.**
+1. What does `x + f(x)` give a deep network that `f(x)` alone does not? What happens to the gradient on the backward pass?
+2. What is the difference between pre-LN and post-LN? Which one is GPT-2, and where exactly does `norm1` sit in `forward`?
+3. If both sub-layers output exactly zero, what does the block return? (See `test_block_is_identity_when_both_branches_output_zero`.)
+
+**Break it on purpose.** Remove the shortcuts: `x = self.drop_shortcut(self.att(self.norm1(x)))` and the same for `ff` (no `x +`). `test_block_is_identity_when_both_branches_output_zero`, `test_block_is_pre_layernorm_residual_composition` and the reference test fail. To see why it matters, stack 12 such blocks, call `.backward()` and print `W_query.weight.grad.norm()` per block. That is what produced the numbers above.
