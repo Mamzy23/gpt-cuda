@@ -78,3 +78,43 @@ First row of `x`: `[40, 367, 2885, 1464]`. The shape stays `(B, T, D)` from here
 3. Why can GPT-2 not process 2,000 tokens at once, and which exact tensor sets that limit?
 
 **Break it on purpose.** In `forward`, return `self.drop(tok)` (drop the position term). The tests `test_matches_manual_table_lookup` and `test_position_matters` fail, because the same token now gets the same vector at every position. Also feed a `(1, 1025)` batch to see the `ValueError`.
+## 4. Single-head self-attention (`model/attention.py`, class `SelfAttention`)
+
+**What it does.** For every token, builds a weighted average of all tokens' value vectors. The weights say "how relevant is token j to token i". Each token turns into a query (what am I looking for), a key (what do I contain) and a value (what do I hand over if picked). This version has no mask, so every token sees every other token.
+
+**Why it is designed this way.**
+- Three separate `Linear` projections let the same token play three roles. Relevance is the dot product `q_i . k_j`, and what is passed on is `v_j`.
+- The scores are divided by `sqrt(d_out)`. A dot product of `d` unit-variance numbers has variance about `d`, so large `d` gives huge scores, softmax collapses to one-hot, and gradients vanish.
+- Softmax runs over the last dim (`j`), so each row is a probability distribution over the tokens that row attends to.
+- This code is intentionally *unfused*: separate matmul, divide, softmax, matmul, with the full `(T, T)` matrix in memory. It is the baseline the CUDA kernel will be measured against. The `(T, T)` matrix is what a FlashAttention-style kernel avoids storing.
+
+**Shapes** (test config: `B=2, T=5, d_in=16, d_out=8`):
+
+| Step | Tensor | Shape |
+|---|---|---|
+| input | `x` | `(B, T, d_in)` = `(2, 5, 16)` |
+| projections | `q`, `k`, `v` | `(B, T, d_out)` = `(2, 5, 8)` |
+| `k.transpose(-2, -1)` | `k^T` | `(B, d_out, T)` = `(2, 8, 5)` |
+| `q @ k^T` | raw scores | `(B, T, T)` = `(2, 5, 5)` |
+| `/ sqrt(d_out)` | scaled scores | `(2, 5, 5)` |
+| `softmax(dim=-1)` | weights, each row sums to 1 | `(2, 5, 5)` |
+| `weights @ v` | output | `(B, T, d_out)` = `(2, 5, 8)` |
+
+**The softmax over the scores, step by step.** One real row from a run (seed 0, `T=4`, `d_out=4`, so the scale is `sqrt(4) = 2`). This is row 3: token 3 scoring tokens 0 to 3.
+
+| Step | What we do | Result for row 3 |
+|---|---|---|
+| 1. raw scores | `q_3 . k_j` for each j | `[-0.977, -0.287, 1.029, -0.528]` |
+| 2. scale | divide by `sqrt(d_out) = 2` | `[-0.489, -0.143, 0.515, -0.264]` |
+| 3. subtract the row max | max is `0.515`. This changes nothing mathematically (it cancels in step 5) but keeps `exp` from overflowing | `[-1.003, -0.658, 0.000, -0.779]` |
+| 4. exponentiate | `exp(.)` makes everything positive. Bigger score means a much bigger number | `[0.367, 0.518, 1.000, 0.459]` |
+| 5. sum and divide | sum is `2.344`. Dividing makes the row sum to 1 | `[0.156, 0.221, 0.427, 0.196]` |
+
+So token 3 takes 43% of its output from token 2's value, 22% from token 1, and so on. The formula is `w_j = exp(s_j - max) / sum_k exp(s_k - max)`. The same thing, vectorized over all rows and batches, is `torch.softmax(scores, dim=-1)`. The max-subtraction trick (step 3) is also what the "online softmax" kernel will have to do incrementally.
+
+**Questions you should be able to answer.**
+1. Why divide by `sqrt(d_out)` and not by `d_out` or not at all? What happens to the softmax row if all scores are multiplied by 100?
+2. Why does subtracting the row max not change the softmax result, and what goes wrong without it for a score of 1000?
+3. This module gives the same output (just permuted) if you shuffle the input tokens. Why? And what in the full model fixes it?
+
+**Break it on purpose.** Remove `/ self.d_out**0.5`, use `d_out=512`, and print `w.max(-1).values.mean()`. Compare with the scaled version. The weights get close to one-hot. Also change `dim=-1` to `dim=-2` in softmax: rows no longer sum to 1 and `test_weights_are_distributions` fails.
