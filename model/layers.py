@@ -1,8 +1,10 @@
-"""Small building blocks of the GPT-2 transformer: LayerNorm, GELU, FeedForward.
+﻿"""Small building blocks of the GPT-2 transformer: LayerNorm, GELU, FeedForward.
 
 All written the plain, unfused way (one tensor op per line). LayerNorm in particular
 is the baseline for the fused CUDA kernel later.
 """
+
+import math
 
 import torch
 from torch import nn
@@ -35,3 +37,22 @@ class LayerNorm(nn.Module):
         var = x.var(dim=-1, keepdim=True, unbiased=False)  # (..., 1)
         x_hat = (x - mean) / torch.sqrt(var + self.eps)  # (..., D)
         return self.scale * x_hat + self.shift  # (..., D)
+
+
+class GELU(nn.Module):
+    """Gaussian Error Linear Unit, tanh approximation (the one OpenAI used for GPT-2).
+
+    A smooth cousin of ReLU: roughly x for large positive x, roughly 0 for large
+    negative x, and a soft curve around 0 instead of a sharp corner. Exactly it is
+    x * Phi(x) where Phi is the standard normal CDF ("keep x with probability
+    Phi(x)"). The tanh formula is a cheap approximation of Phi. We must use THIS
+    version, not the exact erf one, or the pretrained weights give slightly wrong
+    outputs.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # 0.5 * x * (1 + tanh( sqrt(2/pi) * (x + 0.044715 * x^3) ))
+        # Elementwise: output has the same shape as x. Written as separate ops on
+        # purpose; a fused kernel could do all of it in one pass over memory.
+        inner = math.sqrt(2.0 / math.pi) * (x + 0.044715 * x**3)
+        return 0.5 * x * (1.0 + torch.tanh(inner))

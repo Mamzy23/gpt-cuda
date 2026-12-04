@@ -230,3 +230,32 @@ Real run on `x ~ 3*randn + 2`, shape `(2, 10, 768)`: input token had mean 2.19 a
 3. LayerNorm output always has mean 0 and variance 1 before `scale`/`shift`. Why is it still useful to add the learned `scale` and `shift`?
 
 **Break it on purpose.** Change `dim=-1` to `dim=0` in both `mean` and `var` (normalizing over the batch). Shapes still work, but `test_layernorm_tokens_are_independent` and the comparison tests fail. Or remove `+ self.eps` and run `test_layernorm_constant_vector_gives_shift_not_nan`.
+## 8. GELU (`model/layers.py`, class `GELU`)
+
+**What it does.** An elementwise non-linearity: `gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`. Roughly `x` for large positive `x`, roughly 0 for large negative `x`, with a soft curve (and a small dip below zero) in between. Same shape in and out.
+
+**Why it is designed this way.**
+- Without a non-linearity, two stacked `Linear` layers collapse into one `Linear`. The feed-forward network needs one between its two matrices to be able to compute anything interesting.
+- ReLU has a hard corner at 0 and kills all negative inputs. GELU is smooth and lets small negative values through, which trains better in transformers. Exactly, it is `x * Phi(x)`, with `Phi` the standard normal CDF: "keep `x` with probability `Phi(x)`".
+- GPT-2 was trained with the **tanh approximation** of that formula. The exact erf version differs by up to about 4.7e-4 (measured on `[-6, 6]`). That is tiny per element but it compounds over 12 layers, so we must match the OpenAI choice for the pretrained weights. `test_gelu_is_close_to_exact_but_not_identical` pins both facts.
+- `math.sqrt(2/pi)` is a plain Python float (the reference builds a tensor each call). Same value, less overhead.
+- Elementwise and unfused: several temporaries (`x**3`, the product, `tanh`, ...) are written to memory and read back. A fused kernel would do it in one pass. It is a candidate, not a planned kernel (the plan only has LayerNorm and attention).
+
+**Shapes.** `x: (..., D)` -> `(..., D)`. In the model it sees `(B, T, 4*D)` = `(B, T, 3072)`, the widest tensor in the network. No parameters.
+
+**Real values** (from a run):
+
+| x | -3 | -1 | -0.5 | 0 | 0.5 | 1 | 3 |
+|---|---|---|---|---|---|---|---|
+| GELU (tanh) | -0.0036 | -0.1588 | -0.1543 | 0 | 0.3457 | 0.8412 | 2.9964 |
+| ReLU | 0 | 0 | 0 | 0 | 0.5 | 1 | 3 |
+| GELU (exact erf) | -0.0040 | -0.1587 | -0.1543 | 0 | 0.3457 | 0.8413 | 2.9960 |
+
+Minimum of GELU is -0.170, near `x = -0.75`.
+
+**Questions you should be able to answer.**
+1. Why can't the feed-forward network drop the activation function and keep only the two `Linear` layers?
+2. How does GELU differ from ReLU for `x = -0.5` and for `x = 3`? What does "smooth" buy during training?
+3. Why do we use the tanh approximation and not `F.gelu(x)` (exact), given they differ by under 0.001?
+
+**Break it on purpose.** Replace the body of `forward` with `return torch.relu(x)`. The shape test still passes, but `test_gelu_matches_torch_tanh_version`, `test_gelu_matches_reference` and `test_gelu_is_not_relu_it_dips_below_zero` fail. Later, once the model loads real weights, swap in exact `F.gelu` and compare the logits: they drift slightly.
