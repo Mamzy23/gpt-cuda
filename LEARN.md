@@ -316,3 +316,43 @@ Parameters for GPT-2 small: `norm1` 1,536 + attention 2,362,368 + `norm2` 1,536 
 3. If both sub-layers output exactly zero, what does the block return? (See `test_block_is_identity_when_both_branches_output_zero`.)
 
 **Break it on purpose.** Remove the shortcuts: `x = self.drop_shortcut(self.att(self.norm1(x)))` and the same for `ff` (no `x +`). `test_block_is_identity_when_both_branches_output_zero`, `test_block_is_pre_layernorm_residual_composition` and the reference test fail. To see why it matters, stack 12 such blocks, call `.backward()` and print `W_query.weight.grad.norm()` per block. That is what produced the numbers above.
+## 11. The full GPT-2 model (`model/gpt.py`, class `GPTModel`, `GPT_CONFIG_124M`)
+
+**What it does.** Maps a batch of token ids to, for every position, a score for each of the 50,257 vocabulary tokens as the *next* token: `ids -> embeddings -> 12 transformer blocks -> final LayerNorm -> output head -> logits`. Softmax of `logits[b, t]` is the model's probability distribution for the token after position `t`.
+
+**Why it is designed this way.**
+- Everything between the embeddings and the head keeps the shape `(B, T, D)`, which is why blocks stack and why depth is just a config number (`n_layers`).
+- **Final LayerNorm** is needed because pre-LN blocks leave the residual stream un-normalized; the head expects a normalized vector.
+- **Weight tying.** `out_head.weight` *is* `tok_emb.weight`, one shared `(50257, 768)` tensor (`test_output_head_is_tied_to_token_embedding`). The embedding turns a token into a vector, the head scores "how much does this vector look like token t". OpenAI's GPT-2 is trained this way. It saves 38.6M parameters and `parameters()` counts the shared tensor once.
+- **Logits for every position** (not just the last) because training uses all `T` shifted targets at once (entry 2). Generation only reads `logits[:, -1]`.
+- The config is a plain dict. `drop_rate=0.1` is the training value; call `.eval()` (or use 0.0) for inference. `qkv_bias=True` because the OpenAI checkpoint has q/k/v biases (needed in step 5).
+
+**Shapes** (real run: dataloader batch from the-verdict, `B=2, T=4`, full 124M config):
+
+| Stage | Tensor | Shape |
+|---|---|---|
+| dataloader | `ids` (int64) | `(2, 4)` |
+| `emb` (token + position, dropout) | `x` | `(2, 4, 768)` |
+| after `trf_blocks[0]` ... `trf_blocks[11]` | `x` (same shape after every block) | `(2, 4, 768)` |
+| `final_norm` | `x` | `(2, 4, 768)` |
+| `out_head` | logits | `(2, 4, 50257)` |
+
+**Parameter count (GPT-2 small = 124,439,808).** `test_parameter_count_matches_gpt2_small` rebuilds this number by formula and compares it with the real model:
+
+| Part | Parameters |
+|---|---|
+| token embedding `50257 x 768` | 38,597,376 |
+| position embedding `1024 x 768` | 786,432 |
+| 12 blocks x 7,087,872 | 85,054,464 |
+| final LayerNorm | 1,536 |
+| output head | 0 extra (tied) |
+| **Total** | **124,439,808** (about 498 MB in float32) |
+
+Without tying, the head adds another 38,597,376, giving 163,037,184. With `qkv_bias=False` as well (the book's default config) that is 163,009,536, the number the reference chapter prints.
+
+**Questions you should be able to answer.**
+1. Starting from `ids` of shape `(B, T)`, list every tensor shape until the logits. Why does the model output a vocabulary-sized vector for *every* position?
+2. What is weight tying, why does it make sense, and how many parameters does it save for GPT-2 small?
+3. Where do the 124M parameters live? (Which part is largest: embeddings, attention, or feed-forward across the 12 blocks?)
+
+**Break it on purpose.** Delete the `self.out_head.weight = self.emb.tok_emb.weight` line. The model still runs, but `test_output_head_is_tied_to_token_embedding` and `test_parameter_count_matches_gpt2_small` fail (163M parameters), and the logits no longer match the reference test, whose head we tie by hand. Or remove `final_norm` from `forward` and watch the logits comparison fail.
