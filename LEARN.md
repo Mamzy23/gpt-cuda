@@ -259,3 +259,31 @@ Minimum of GELU is -0.170, near `x = -0.75`.
 3. Why do we use the tanh approximation and not `F.gelu(x)` (exact), given they differ by under 0.001?
 
 **Break it on purpose.** Replace the body of `forward` with `return torch.relu(x)`. The shape test still passes, but `test_gelu_matches_torch_tanh_version`, `test_gelu_matches_reference` and `test_gelu_is_not_relu_it_dips_below_zero` fail. Later, once the model loads real weights, swap in exact `F.gelu` and compare the logits: they drift slightly.
+## 9. Feed-forward network (`model/layers.py`, class `FeedForward`)
+
+**What it does.** Two linear layers with GELU between them: widen each token's vector from `D` to `4D`, apply GELU, shrink back to `D`. The same two matrices are applied independently to every token.
+
+**Why it is designed this way.**
+- Division of labour inside a block: **attention** moves information *between* tokens; the **feed-forward** layer then *computes* on each token's own vector. Tokens never interact inside `FeedForward` (`test_feedforward_acts_on_each_token_independently`).
+- Widening to `4D` (3072 for GPT-2 small) gives the layer many hidden features to compute before projecting back. `4` is GPT-2's design choice, not a law.
+- The output goes back to `D` so the block's output can be added to its input (the residual connection) and blocks can be stacked.
+- Roughly two thirds of each block's parameters live here: 4,722,432 of 7,087,872 (66.6%). The attention layer, with its four `768 x 768` matrices, has the other third (2,362,368 including the q/k/v biases).
+- The attribute is called `layers` and is an `nn.Sequential` like the reference, so layer indices `[0]` and `[2]` line up when we load pretrained weights.
+
+**Shapes** (`B=2, T=5`, `D=768`):
+
+| Step | Tensor | Shape |
+|---|---|---|
+| input | `x` | `(2, 5, 768)` |
+| `Linear(768, 3072)` | hidden | `(2, 5, 3072)` (weight `(3072, 768)`) |
+| `GELU` | hidden | `(2, 5, 3072)` |
+| `Linear(3072, 768)` | output | `(2, 5, 768)` (weight `(768, 3072)`) |
+
+Parameters: `768*3072 + 3072 + 3072*768 + 768 = 4,722,432`. `nn.Linear` stores its weight as `(out_features, in_features)` and computes `x @ W.T + b`. This matters when loading OpenAI weights, which are stored transposed.
+
+**Questions you should be able to answer.**
+1. If attention already mixes information, why do we need the feed-forward layer? What can't attention do on its own?
+2. What would change if `FeedForward` had no GELU between the two `Linear` layers?
+3. Where are most of a transformer block's parameters, and what does that say about where a speed-up would pay off most (as a matmul), compared with LayerNorm (no matmul)?
+
+**Break it on purpose.** Replace `GELU()` with `nn.Identity()` in `layers`. The shape test passes, but `test_feedforward_matches_manual_matrix_math` and the reference test fail. Then show on paper (or numerically) that `W2 @ (W1 @ x)` equals a single matrix `(W2 @ W1) @ x`: two linear layers without an activation are one linear layer.

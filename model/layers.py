@@ -56,3 +56,25 @@ class GELU(nn.Module):
         # purpose; a fused kernel could do all of it in one pass over memory.
         inner = math.sqrt(2.0 / math.pi) * (x + 0.044715 * x**3)
         return 0.5 * x * (1.0 + torch.tanh(inner))
+
+
+class FeedForward(nn.Module):
+    """Position-wise MLP: widen D -> 4D, GELU, shrink 4D -> D.
+
+    Attention moves information BETWEEN tokens; this layer then processes each token
+    on its own (the same two matrices are applied to every position, tokens never
+    interact here). Most of a block's parameters live in this layer. The `layers`
+    attribute name matches the reference so pretrained weights map across easily.
+    """
+
+    def __init__(self, emb_dim: int) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(emb_dim, 4 * emb_dim),  # expand: room to compute many features
+            GELU(),
+            nn.Linear(4 * emb_dim, emb_dim),  # project back so blocks can be stacked
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # (B, T, D) -> (B, T, 4D) -> (B, T, 4D) -> (B, T, D)
+        return self.layers(x)
