@@ -57,11 +57,13 @@ def main() -> None:
     env = {**os.environ, "TORCH_CUDA_ARCH_LIST": "7.5", "CUDA_VISIBLE_DEVICES": "0",
            "PYTHONPATH": str(repo)}
     run([sys.executable, "kernels/build.py"], cwd=repo, env=env)  # compile + smoke check
-    run([sys.executable, "-m", "pytest", "tests/test_layernorm_kernel.py", "-v"], cwd=repo, env=env)
-    run([sys.executable, "bench/bench_layernorm.py"], cwd=repo, env=env)
+    run([sys.executable, "-m", "pytest", "tests/test_layernorm_kernel.py",
+         "tests/test_layernorm_v1_kernel.py", "-v"], cwd=repo, env=env)
+    out_csv = repo / "bench/results/layernorm_bench_t4_v0_v1.csv"
+    run([sys.executable, "bench/bench_layernorm.py", "--out", str(out_csv)], cwd=repo, env=env)
 
-    print("\nResults CSV:", repo / "bench/results/layernorm_bench.csv")
-    print((repo / "bench/results/layernorm_bench.csv").read_text())
+    print("\nResults CSV:", out_csv)
+    print(out_csv.read_text())
 
 
 if __name__ == "__main__":
