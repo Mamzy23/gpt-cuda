@@ -70,13 +70,16 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 14.
 
 **Next goal:** step 7, CUDA kernel 1: fused LayerNorm v0 (naive) in `kernels/`, with a pytest test against `model/layernorm` and a Kaggle/Colab build-and-test script.
-## Session 6 (2026-12-05), in progress
+## Session 6 (2026-12-05)
 **Done**
-- Step 7, LayerNorm v0 written: `kernels/layernorm_v0.cu` (+ binding), `kernels/build.py`, `tests/test_layernorm_kernel.py`, `bench/bench_layernorm.py`, `kaggle/run_tests.py`, LEARN entry 15.
-- Locally: 111 passed, 15 skipped (all GPU tests skip without CUDA). Python files compile.
+- Step 7, LayerNorm v0 written and run on Kaggle (Tesla T4): `kernels/layernorm_v0.cu`, `kernels/build.py`, `tests/test_layernorm_kernel.py`, `bench/bench_layernorm.py`, `kaggle/run_tests.py`, LEARN entry 15.
+- Kaggle result: builds, 15/15 tests pass, max abs diff vs `F.layer_norm` 1.19e-06.
+- Benchmark (`bench/results/layernorm_bench_t4_v0.csv`): v0 is about 3.6x faster than our unfused LayerNorm at 8192 and 32768 rows (2.7x at 1024, 5.8x at 128), but 1.1 to 1.5x SLOWER than `F.layer_norm` at every size. Effective bandwidth about 175 GB/s vs about 220 GB/s for PyTorch (T4 peak about 320).
+- Local: 111 passed, 15 skipped (GPU tests skip without CUDA).
 
 **Broken / open**
-- **The `.cu` file has NEVER been compiled or run** (no nvcc, no GPU here). It may fail to build or fail tests on Kaggle. No speedup numbers exist.
-- Needs a Kaggle run; paste back the output.
+- v0 loses to `F.layer_norm`. Hypothesis (unverified until v1 is measured): thread 0's serial final reduction. Other possible causes (three global-memory passes, block shape) are not ruled out.
+- Kaggle numbers are from one session on one GPU; no run-to-run comparison across sessions yet.
+- Student has not yet answered the LEARN.md questions for entries 1 to 15.
 
-**Next goal:** get v0 building and passing on Kaggle, record the benchmark CSV, then v1 (warp-shuffle reduction).
+**Next goal:** v1 (warp-shuffle reductions), run on Kaggle, compare with v0 and `F.layer_norm`.
