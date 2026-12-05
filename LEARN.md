@@ -571,3 +571,53 @@ So the serial part of v0 is gone: the only shared memory traffic is 8 floats, an
 3. In `warp_reduce_sum`, why is only lane 0's result valid? What do lanes 16 to 31 hold after the first step?
 
 **Break it on purpose.** In `block_reduce_sum`, wrap the `warp_reduce_sum(val)` call in `if (threadIdx.x < 100)`. Warp 3 is then only partly active but still calls the full-mask shuffle: undefined behaviour (wrong sums, or a hang). Or remove the `__syncthreads()` after `warp_sums[warp] = val`: warp 0 may read stale partials, so the result is wrong only sometimes. Run the test several times.
+## 17. CUDA attention v0, the naive forward pass (`kernels/attention_v0.cu`)
+
+**What it does.** Computes the core of attention, `softmax(Q K^T / sqrt(Dh) + causal mask) V`, for `q, k, v` of shape `(B, H, T, 64)`, float32, forward only, no dropout. It replaces only the middle of `model/attention.py` (scores, mask, softmax, weights @ V), not the q/k/v/output projections. The PyTorch version in `model/attention.py` is untouched and stays the baseline. Other head sizes and `T > 8192` are rejected with a clear error.
+
+**Why it is designed this way.**
+- **One block per (batch, head, query row)**: grid = `B*H*T` blocks of 256 threads. Each query row's softmax is independent of every other row's, so a block needs no cooperation with other blocks. `blockIdx.x` is the row index in memory order, so `row % T` is the query position `i`.
+- **The causal mask is "do not compute"**, not "compute and set to -inf": the loops only run over keys `j <= i`.
+- **The T x T score matrix never goes to global memory.** One row of scores (`i+1` floats) lives in shared memory while the block works on it. The unfused PyTorch code writes and reads the whole `(B, H, T, T)` matrix several times (scores, scaled, masked, softmax output). Avoiding that is the point of fusion; the benchmark records peak memory to check it rather than assume it.
+- **Numerically stable softmax:** find the row max (block reduction), then use `exp(score - max)`. Without it, scores above about 88.7 make `exp` overflow float32 to `inf`, and `inf/inf` is NaN. Division by the sum is delayed to the end: one multiply per output element, not one divide per score.
+- **Three phases**, separated by `__syncthreads()`:
+  1. thread `t` computes the scores of keys `t, t+256, ...` (each a 64-term dot product with `q`) and the row max;
+  2. each thread turns its own scores into `exp(score - max)` and sums them (block reduction);
+  3. the 256 threads split the output: thread `t` owns output dim `t % 64` and key group `t / 64` (4 groups). Each accumulates `weight * V[j][d]` over its keys, the 4 partials per dim are added through shared memory, and the result is multiplied by `1/sum`.
+- Block reductions reuse the **warp-shuffle pattern from LayerNorm v1** (entry 16), templated on the operation (`SumOp`, `MaxOp`), because attention needs both a max and a sum.
+
+**Shared-memory layout** (dynamic, one allocation per block, floats):
+
+```
+| q_s [64] | out_part [4*64] | warp_sums [8] | s_stat [2] | scores [T] |
+   query      phase-3 partials   reduction       row max,     one row of
+   row                           scratch         1/sum        scores, then
+                                                              exp weights
+fixed part = 64 + 256 + 8 + 2 = 330 floats (FIXED_SMEM_FLOATS in the code)
+```
+
+Total bytes = `(330 + T) * 4`. At T = 1024 that is 5,416 bytes. The default limit per block is 48 KB on NVIDIA GPUs (more needs an opt-in). `MAX_T = 8192` is the explicit cap: `(330 + 8192) * 4 = 34,088` bytes, inside the limit, and the host code raises "sequence length ... too large" beyond it. GPT-2's context is 1024.
+
+**Shapes** (batch B, heads H, tokens T, head dim Dh = 64):
+
+| Tensor | Shape |
+|---|---|
+| `q`, `k`, `v` in | `(B, H, T, 64)`, contiguous |
+| grid | `(B*H*T,)` blocks, 256 threads each |
+| scores for one block | `(i+1,)` in shared memory |
+| `out` | `(B, H, T, 64)` |
+
+**Why this version is slow (by design; v1 and v2 address each point).**
+- **K and V are re-read from global memory for every query row.** Rows `i` and `i+1` of the same head read almost the same keys and values, but blocks share nothing. Arithmetic on the requests: at T = 1024, one head's row `i` requests `(i+1) * 64 * 2` floats of K and V, which summed over `i` is about 67M floats = 268 MB per head, 12.9 GB over the 48 heads of B=4, H=12, against 25 MB if each K and V element were read once. Much of that is served by the GPU's L2 cache, so this is the volume of requests, not measured DRAM traffic.
+- **Only one block works on each row**, and rows are very uneven: row 1023 does 1024x the work of row 0. Early rows use few of the 256 threads.
+- **Phase 1 is uncoalesced:** each thread reads a full 64-float key row, so neighbouring threads read addresses 256 bytes apart. (Phase 3 is coalesced.)
+- No tiling and no tensor cores. v1 will tile K and V so a block handles several query rows per K/V load; v2 will use an online softmax so scores are never held as a full row (removing the `T <= 8192` limit).
+
+**Status.** Written, tests written, not yet compiled or run on a GPU (no nvcc here). **No performance numbers exist, so no speed claim is made.** On the T4 the benchmark will also report which backend `F.scaled_dot_product_attention` actually used: PyTorch's FlashAttention backend needs Ampere or newer, so it is expected to be unavailable on a Turing GPU, but we check, not assume.
+
+**Questions you should be able to answer.**
+1. Why does subtracting the row max not change the softmax result, and what exactly breaks without it (give a score value)?
+2. Why is each block's work independent, and why does that let the causal mask be implemented by looping only to `j <= i`?
+3. Why is this kernel slow even though it never writes the score matrix to global memory? Name two reasons.
+
+**Break it on purpose.** (a) In phase 2, replace `expf(scores[j] - row_max)` with `expf(scores[j])`: ordinary inputs still pass, but `test_large_magnitude_scores_are_stable` fails with NaN. (b) Change the loop bound `j <= i` to `j < T` in phase 1 and 2: the mask is gone, and `test_causal_future_keys_and_values_do_not_matter` and the comparison with SDPA both fail.
