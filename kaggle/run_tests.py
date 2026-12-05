@@ -8,7 +8,7 @@ In a Kaggle notebook (GPU enabled), one cell:
 
 Re-running: the script pulls the latest commit instead of cloning again.
 Kaggle already ships a CUDA build of torch, so torch is NOT installed from requirements.txt
-(that would replace it with the CPU wheel).
+(that would replace it with the CPU wheel). numpy is skipped too (Kaggle's own is used).
 """
 
 import os
@@ -45,9 +45,12 @@ def main() -> None:
         print(f"  GPU {i}: {torch.cuda.get_device_name(i)}, capability {torch.cuda.get_device_capability(i)}")
     subprocess.run(["nvcc", "--version"])
 
-    # 3. Install requirements except torch. ninja is the build tool cpp_extension uses.
+    # 3. Install requirements except torch and numpy. Kaggle ships both: torch must stay the
+    # CUDA build, and our numpy pin conflicts with Kaggle's preinstalled packages.
+    # ninja is the build tool cpp_extension uses.
+    skip = ("torch", "numpy")
     reqs = [ln.strip() for ln in (repo / "requirements.txt").read_text().splitlines()
-            if ln.strip() and not ln.startswith("#") and not ln.lower().startswith("torch")]
+            if ln.strip() and not ln.startswith("#") and not ln.lower().startswith(skip)]
     run([sys.executable, "-m", "pip", "install", "-q", "ninja", *reqs])
 
     # 4. Build for the T4 only and use one GPU, so timings are not mixed between the two.
