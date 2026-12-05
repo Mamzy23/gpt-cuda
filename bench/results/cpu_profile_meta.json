@@ -1,0 +1,36 @@
+{
+  "what": "CPU profile of the plain PyTorch GPT-2 124M forward pass (random weights, batch 1, float32)",
+  "warning": "CPU only. Does not predict GPU behaviour; repeat on a GPU for the CUDA work.",
+  "torch": "2.15.0+cpu",
+  "threads": 12,
+  "cpu": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel",
+  "runs": [
+    {
+      "seq_len": 64,
+      "iters_per_repeat": 10,
+      "repeats": 3,
+      "profiled_ms_per_forward": 75.46,
+      "unprofiled_ms_per_forward": 75.64,
+      "profiler_overhead_x": 1.0,
+      "sum_of_op_self_time_over_wall": 0.962
+    },
+    {
+      "seq_len": 256,
+      "iters_per_repeat": 5,
+      "repeats": 3,
+      "profiled_ms_per_forward": 225.29,
+      "unprofiled_ms_per_forward": 222.34,
+      "profiler_overhead_x": 1.01,
+      "sum_of_op_self_time_over_wall": 0.968
+    },
+    {
+      "seq_len": 1024,
+      "iters_per_repeat": 3,
+      "repeats": 3,
+      "profiled_ms_per_forward": 1192.61,
+      "unprofiled_ms_per_forward": 1318.85,
+      "profiler_overhead_x": 0.9,
+      "sum_of_op_self_time_over_wall": 0.964
+    }
+  ]
+}
