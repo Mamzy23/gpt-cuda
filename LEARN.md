@@ -534,3 +534,40 @@ At large sizes v0 is about 3.6x faster than our unfused LayerNorm, which is what
 3. Why is thread 0 summing 256 partials in a loop slow, and what does a warp shuffle reduction change?
 
 **Break it on purpose.** Delete the first `__syncthreads()` (after `partial[tid] = sum`). Thread 0 can read partials that other threads have not written yet. The result is occasionally wrong (random, hard to reproduce), and `test_matches_F_layer_norm` may pass or fail from run to run. Rerun the test 20 times. This is why GPU races are dangerous.
+## 16. Warp shuffles and LayerNorm v1 (`kernels/layernorm_v1.cu`)
+
+**What it does.** Same LayerNorm as v0 (same launch: one block of 256 threads per row, same three passes, same two-pass variance). The only change is how the 256 per-thread partial sums are added up. v0 had thread 0 add all 256 in a serial loop. v1 uses **warp shuffles**.
+
+**What a warp is.** The GPU runs threads in groups of 32 called warps. The 32 threads of a warp execute the same instruction at the same time (lock-step). A block of 256 threads is 8 warps. Thread `t` is in warp `t / 32` and is "lane" `t % 32` of it.
+
+**What a shuffle is.** `__shfl_down_sync(mask, val, offset)` gives lane `i` the value `val` held by lane `i + offset` of the same warp. It moves data register-to-register inside the warp: no shared memory, no `__syncthreads()`. The `_sync` and the mask (`0xffffffff` = all 32 lanes) say which lanes must reach the call; every one of them must, or the result is undefined.
+
+**The reduction, step by step** (`warp_reduce_sum`). Start with 32 values, one per lane. Add the value from lane `i+16` into lane `i`; then from `i+8`; then 4, 2, 1. After 5 steps lane 0 holds the sum of all 32. That is `log2(32) = 5` parallel steps, instead of 31 serial additions, and all 32 lanes are busy.
+
+```
+offset 16:  lane0 += lane16, lane1 += lane17, ... lane15 += lane31   (16 additions at once)
+offset  8:  lane0 += lane8,  ... lane7 += lane15
+offset  4 / 2 / 1: same idea, always halving
+result: lane 0 = sum of all 32
+```
+
+**Combining the 8 warps** (`block_reduce_sum`), because a shuffle cannot cross warps:
+1. every warp reduces its own 32 values with shuffles (in registers);
+2. lane 0 of each warp writes the warp sum to `warp_sums[warp]` in shared memory (8 floats);
+3. `__syncthreads()`, so all 8 are written;
+4. warp 0 reads them (lanes 8 to 31 use 0) and does one more shuffle reduction. Thread 0 gets the block total.
+
+So the serial part of v0 is gone: the only shared memory traffic is 8 floats, and the only barrier is the one that was already needed.
+
+**Why it is designed this way.** I changed only the reduction on purpose. Everything else (block size, three passes over global memory, indexing) is identical to v0, so any speed difference between v0 and v1 can be blamed on the reduction. If v1 is not faster, the hypothesis in entry 15 (serial reduction is the cause) is wrong.
+
+**Shapes.** Same as v0: `(rows, D)` in, `(rows, D)` out; grid `(rows,)`, block `(256,)`; shared memory is now 8 + 2 floats instead of 256 + 2.
+
+**Status.** Written, not yet compiled or run. Tests are `tests/test_layernorm_v1_kernel.py` (adds D = 31, 32, 33, 1024 around the warp size, and a check that v1 agrees with v0). **No performance numbers for v1 exist yet.**
+
+**Questions you should be able to answer.**
+1. What is a warp, and why can `__shfl_down_sync` skip shared memory and `__syncthreads()` inside one?
+2. Why do 8 warps still need a shared-memory step? Why is there a barrier before warp 0 reads `warp_sums`?
+3. In `warp_reduce_sum`, why is only lane 0's result valid? What do lanes 16 to 31 hold after the first step?
+
+**Break it on purpose.** In `block_reduce_sum`, wrap the `warp_reduce_sum(val)` call in `if (threadIdx.x < 100)`. Warp 3 is then only partly active but still calls the full-mask shuffle: undefined behaviour (wrong sums, or a hang). Or remove the `__syncthreads()` after `warp_sums[warp] = val`: warp 0 may read stale partials, so the result is wrong only sometimes. Run the test several times.
