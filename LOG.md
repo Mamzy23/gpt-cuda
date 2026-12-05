@@ -70,3 +70,13 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 14.
 
 **Next goal:** step 7, CUDA kernel 1: fused LayerNorm v0 (naive) in `kernels/`, with a pytest test against `model/layernorm` and a Kaggle/Colab build-and-test script.
+## Session 6 (2026-12-05), in progress
+**Done**
+- Step 7, LayerNorm v0 written: `kernels/layernorm_v0.cu` (+ binding), `kernels/build.py`, `tests/test_layernorm_kernel.py`, `bench/bench_layernorm.py`, `kaggle/run_tests.py`, LEARN entry 15.
+- Locally: 111 passed, 15 skipped (all GPU tests skip without CUDA). Python files compile.
+
+**Broken / open**
+- **The `.cu` file has NEVER been compiled or run** (no nvcc, no GPU here). It may fail to build or fail tests on Kaggle. No speedup numbers exist.
+- Needs a Kaggle run; paste back the output.
+
+**Next goal:** get v0 building and passing on Kaggle, record the benchmark CSV, then v1 (warp-shuffle reduction).
