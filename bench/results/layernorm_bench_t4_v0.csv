@@ -1,0 +1,13 @@
+device,rows,D,impl,median_ms,min_ms,max_ms,effective_GBps
+Tesla T4,128,768,cuda_v0,0.01618,0.01542,0.01853,48.6
+Tesla T4,128,768,F.layer_norm,0.01499,0.01427,0.0155,52.5
+Tesla T4,128,768,model.LayerNorm (unfused),0.0936,0.09243,0.0974,8.4
+Tesla T4,1024,768,cuda_v0,0.06213,0.06205,0.06289,101.3
+Tesla T4,1024,768,F.layer_norm,0.04059,0.04055,0.04087,155.0
+Tesla T4,1024,768,model.LayerNorm (unfused),0.16867,0.16855,0.16966,37.3
+Tesla T4,8192,768,cuda_v0,0.29069,0.27453,0.2908,173.1
+Tesla T4,8192,768,F.layer_norm,0.22524,0.21049,0.22766,223.5
+Tesla T4,8192,768,model.LayerNorm (unfused),1.07872,1.07853,1.08064,46.7
+Tesla T4,32768,768,cuda_v0,1.15212,1.12722,1.15735,174.7
+Tesla T4,32768,768,F.layer_norm,0.93223,0.88918,0.94046,216.0
+Tesla T4,32768,768,model.LayerNorm (unfused),4.17612,4.17484,4.17749,48.2
