@@ -56,3 +56,17 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 13.
 
 **Next goal:** step 6, profile the model on CPU (`bench/`) to find the slowest operations and decide which ones the CUDA kernels should target.
+## Session 5 (2026-12-05)
+**Done**
+- Step 6, CPU profile. The laptop died mid-step; on restart `bench/profile_cpu.py`, `tests/test_profile_cpu.py` and all three result files in `bench/results/` were already complete (all three sequence lengths present, tests pass), so nothing was re-run or rewritten.
+- Added LEARN.md entry 14 (states that a CPU profile does not predict GPU behaviour), `requirements.txt` (pinned to `.venv`; only packages the code imports), this log entry.
+- Findings (CPU only): the Linear layers (projections, feed-forward, head) are 59 to 76% of time; attention (matmuls + softmax + mask/scale/copies) grows from about 10% at T = 64 to about 25% at T = 1024; LayerNorm 5 to 11%, GELU 5 to 7%.
+- `pytest`: 111 passed (CPU).
+
+**Broken / open**
+- Nothing broken. Numbers come from one machine with random weights, 3 repeats, and are noisy (e.g. T = 1024 profiled run was faster than unprofiled).
+- None of this says what is slow on a GPU. The profile has to be repeated on Kaggle/Colab before the kernel priorities are final.
+- `.venv` has the CPU build of torch (`2.15.0+cpu`); `requirements.txt` pins `torch==2.15.0`. Jupyter and matplotlib are in `.venv` but nothing imports them, so they are not listed.
+- Student has not yet answered the LEARN.md questions for entries 1 to 14.
+
+**Next goal:** step 7, CUDA kernel 1: fused LayerNorm v0 (naive) in `kernels/`, with a pytest test against `model/layernorm` and a Kaggle/Colab build-and-test script.
