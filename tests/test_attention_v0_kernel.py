@@ -75,18 +75,24 @@ def test_causal_future_keys_and_values_do_not_matter(attention_v0):
 
 
 def test_large_magnitude_scores_are_stable(attention_v0):
-    # q, k ~ N(0, 6^2): scores have std 36, so the largest ones exceed 88, where a naive
-    # exp(score) overflows float32 (to inf, then inf/inf = NaN). Max subtraction prevents it.
-    q, k, v = random_qkv((1, 4, 256, 64), seed=1, scale=6.0)
+    # Add a large constant direction to q and k, so every score is shifted up by about
+    # amp^2/Dh = 98 and the largest reach ~125. exp(score) overflows float32 above ~88.7
+    # (inf, then inf/inf = NaN), so an implementation WITHOUT max subtraction fails here.
+    # Softmax is shift-invariant, so the true answer is still an ordinary attention result.
+    # (Scaling q, k by a big factor instead would make even PyTorch's float32 result miss
+    # the float64 truth by 2.5e-4, so the test would measure conditioning, not the kernel.)
+    amp = 28.0
+    q, k, v = random_qkv((1, 4, 256, 64), seed=1)
+    u = torch.full((64,), 1 / 8, device="cuda")  # unit vector
+    q, k = q + amp * u, k + amp * u
     scores = q @ k.transpose(-2, -1) / 8.0
-    assert scores.max().item() > 88, "test setup: scores must be large enough to overflow exp"
+    assert scores.max().item() > 88.8, "test setup: scores must be large enough to overflow exp"
     out = attention_v0(q, k, v)
     assert torch.isfinite(out).all()
-    # The float32 reference suffers the same rounding in the scores, so compare against a
-    # float64 computation of the same formula as the ground truth.
+    # Ground truth: the same formula in float64. (On CPU this input gives a float32 error of
+    # about 3e-5, so 1e-4 is a fair bound.)
     truth = plain_attention(q.double(), k.double(), v.double()).float()
     torch.testing.assert_close(out, truth, atol=ATOL, rtol=RTOL)
-
 
 def test_rejects_other_head_sizes(attention_v0):
     q, k, v = random_qkv((1, 2, 8, 32))
