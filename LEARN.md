@@ -516,8 +516,18 @@ Greedy decoding is fluent but repeats itself (the second sentence copies the fir
 
 **Shapes.** `x: (B, T, D)` -> flattened `(rows = B*T, D)`; `scale, shift: (D,)`; output same shape as `x`. Launch: grid `(rows,)`, block `(256,)`, shared memory 256 floats + 2.
 
-**Status.** Tests (`tests/test_layernorm_kernel.py`, atol = rtol = 1e-5 against `F.layer_norm` and our `LayerNorm`) and the benchmark (`bench/bench_layernorm.py`) only run with a GPU. **No GPU numbers exist yet, so no speed claim is made.**
+**Results on a Tesla T4** (Kaggle, `bench/results/layernorm_bench_t4_v0.csv`, D = 768, float32). Build OK, max abs diff 1.19e-06 vs `F.layer_norm`, all 15 tests pass.
 
+| rows | cuda_v0 (ms) | F.layer_norm (ms) | our unfused LayerNorm (ms) | v0 vs unfused | v0 vs F.layer_norm |
+|---|---|---|---|---|---|
+| 128 | 0.0162 | 0.0150 | 0.0936 | 5.8x faster | 1.08x slower |
+| 1024 | 0.0621 | 0.0406 | 0.1687 | 2.7x faster | 1.53x slower |
+| 8192 | 0.2907 | 0.2252 | 1.0787 | 3.7x faster | 1.29x slower |
+| 32768 | 1.1521 | 0.9322 | 4.1761 | 3.6x faster | 1.24x slower |
+
+At large sizes v0 is about 3.6x faster than our unfused LayerNorm, which is what fusing buys. But it LOSES to PyTorch's `F.layer_norm` at every size (1.1 to 1.5x slower). Effective bandwidth (read x + write y): v0 about 175 GB/s, `F.layer_norm` about 216 to 224 GB/s, T4 peak about 320 GB/s. Timings are medians of 7 repeats on one GPU of one Kaggle session.
+
+**Why v0 is slower: a hypothesis, NOT yet measured.** The likely cause is thread 0's serial final reduction: twice per row, 255 of 256 threads idle at a barrier while thread 0 does 255 dependent additions through shared memory. That is latency the other kernels do not pay. Other candidates I have not ruled out: three passes over the row from global memory, and 256-thread blocks being less well matched to D = 768 than PyTorch's launch shape. Only v1 can tell: v1 changes the reductions and nothing else, so if it closes the gap, the serial loop was the cause; if not, the hypothesis was wrong.
 **Questions you should be able to answer.**
 1. Why is LayerNorm memory-bound, and how does fusing it into one kernel make it faster?
 2. What would go wrong if you removed the second `__syncthreads()` (the one after thread 0 writes `s_mean`)?
