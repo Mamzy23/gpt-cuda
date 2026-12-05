@@ -19,6 +19,11 @@ from pathlib import Path
 REPO_URL = "https://github.com/Mamzy23/gpt-cuda.git"
 REPO_DIR = Path(os.environ.get("REPO_DIR", "/kaggle/working/gpt-cuda"))
 
+# Every file matching this is run. Name new kernel test files tests/test_<name>_kernel.py.
+KERNEL_TEST_GLOB = "test_*_kernel.py"
+# bench script -> CSV it writes (in bench/results/). Every bench/bench_*.py must be listed.
+BENCHES = {"bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv"}
+
 
 def run(cmd, **kw):
     print("\n$", " ".join(map(str, cmd)), flush=True)
@@ -57,13 +62,47 @@ def main() -> None:
     env = {**os.environ, "TORCH_CUDA_ARCH_LIST": "7.5", "CUDA_VISIBLE_DEVICES": "0",
            "PYTHONPATH": str(repo)}
     run([sys.executable, "kernels/build.py"], cwd=repo, env=env)  # compile + smoke check
-    run([sys.executable, "-m", "pytest", "tests/test_layernorm_kernel.py",
-         "tests/test_layernorm_v1_kernel.py", "-v"], cwd=repo, env=env)
-    out_csv = repo / "bench/results/layernorm_bench_t4_v0_v1.csv"
-    run([sys.executable, "bench/bench_layernorm.py", "--out", str(out_csv)], cwd=repo, env=env)
 
-    print("\nResults CSV:", out_csv)
-    print(out_csv.read_text())
+    # 5. Tests: EVERY kernel test file found on disk, so a new kernel cannot be forgotten.
+    test_files = sorted(p.relative_to(repo).as_posix() for p in (repo / "tests").glob(KERNEL_TEST_GLOB))
+    if not test_files:
+        sys.exit(f"FAIL: no files match tests/{KERNEL_TEST_GLOB}")
+    print("\nKernel test files:", *test_files, sep="\n  ")
+    junit = repo / "kernel_tests.xml"
+    run([sys.executable, "-m", "pytest", *test_files, "-v", f"--junitxml={junit}"], cwd=repo, env=env)
+    check_every_file_ran(junit, test_files)  # pytest exit code 0 is not enough: skips also exit 0
+
+    # 6. Benchmarks: every bench/bench_*.py must be registered in BENCHES (and so run).
+    found = sorted(p.name for p in (repo / "bench").glob("bench_*.py"))
+    if found != sorted(BENCHES):
+        sys.exit(f"FAIL: bench scripts on disk {found} != registered in run_tests.py {sorted(BENCHES)}")
+    for script, csv_name in BENCHES.items():
+        out_csv = repo / "bench/results" / csv_name
+        run([sys.executable, f"bench/{script}", "--out", str(out_csv)], cwd=repo, env=env)
+        print("\nResults CSV:", out_csv)
+        print(out_csv.read_text())
+    print("\nALL KERNEL TESTS PASSED AND ALL BENCHMARKS RAN.")
+
+
+def check_every_file_ran(junit: Path, test_files: list) -> None:
+    """Fail loudly if any kernel test file ran no tests, or if any test was skipped."""
+    import xml.etree.ElementTree as ET
+
+    passed = {f: 0 for f in test_files}
+    skipped = []
+    for case in ET.parse(junit).getroot().iter("testcase"):
+        # classname looks like "tests.test_layernorm_kernel"
+        file = case.get("classname", "").split(".")[1] + ".py" if "." in case.get("classname", "") else ""
+        file = f"tests/{file}"
+        if case.find("skipped") is not None:
+            skipped.append(f"{file}::{case.get('name')}")
+        elif case.find("failure") is None and case.find("error") is None and file in passed:
+            passed[file] += 1
+    for f, n in passed.items():
+        print(f"  {f}: {n} passed")
+    missing = [f for f, n in passed.items() if n == 0]
+    if missing or skipped:
+        sys.exit(f"FAIL: files with no passing tests: {missing}; skipped tests: {skipped[:5]}")
 
 
 if __name__ == "__main__":
