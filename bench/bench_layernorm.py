@@ -1,4 +1,4 @@
-"""Time our CUDA LayerNorm kernel against PyTorch's F.layer_norm (and our unfused
+"""Time our CUDA LayerNorm kernels (v0 naive, v1 warp shuffle) against PyTorch's F.layer_norm (and our unfused
 model/layers.py LayerNorm, the baseline from the CPU profile).
 
     python bench/bench_layernorm.py            # writes bench/results/layernorm_bench.csv
@@ -60,7 +60,7 @@ def main() -> None:
     if not torch.cuda.is_available():
         sys.exit("No CUDA GPU available: run this on Kaggle/Colab.")
 
-    from kernels.build import layernorm_v0
+    from kernels.build import layernorm_v0, layernorm_v1
 
     dev = torch.cuda.get_device_name()
     print(f"device: {dev}  torch {torch.__version__}")
@@ -71,12 +71,14 @@ def main() -> None:
         x = torch.randn(rows, D, device="cuda")
         impls = {
             "cuda_v0": lambda: layernorm_v0(x, scale, shift, 1e-5),
+            "cuda_v1": lambda: layernorm_v1(x, scale, shift, 1e-5),
             "F.layer_norm": lambda: F.layer_norm(x, (D,), scale, shift, 1e-5),
             "model.LayerNorm (unfused)": lambda: ours_ref(x),
         }
         with torch.no_grad():
             # never time a wrong kernel
-            torch.testing.assert_close(impls["cuda_v0"](), impls["F.layer_norm"](), atol=1e-5, rtol=1e-5)
+            for k in ("cuda_v0", "cuda_v1"):
+                torch.testing.assert_close(impls[k](), impls["F.layer_norm"](), atol=1e-5, rtol=1e-5)
             for name, fn in impls.items():
                 ms = time_ms(fn)
                 med = statistics.median(ms)
