@@ -467,3 +467,37 @@ T=0.8, top_k=40, seed=123, "Every effort moves you":
 ```
 
 Greedy decoding is fluent but repeats itself (the second sentence copies the first) and the France answer is a loop. This is a known weakness of always taking the top token, and it is why sampling with temperature and top-k exists. The model is small (124M), so factual answers are unreliable. With a fixed seed, the sampled text is reproducible.
+
+## 14. CPU profile of the forward pass (`bench/profile_cpu.py`)
+
+**What it does.** Runs one forward pass of the plain-PyTorch GPT-2 124M (random weights, batch 1, float32) under `torch.profiler`, and sorts every low-level op into a category (attention projections, the two T x T attention matmuls, softmax, LayerNorm, GELU, feed-forward matmuls, output head, ...). It reports milliseconds per forward pass and share of the total, for T = 64, 256 and 1024. Results are in `bench/results/` (`cpu_profile.csv` by category, `cpu_profile_ops.csv` by aten op, `cpu_profile_meta.json` for machine and profiler overhead). Run it with `python bench/profile_cpu.py`.
+
+**IMPORTANT: a CPU profile does not predict GPU behaviour.** This is where a CPU spends time on our unfused code. A GPU has far more arithmetic throughput relative to memory bandwidth, so matmuls (cuBLAS, tensor cores) get relatively cheaper and memory-bound ops (LayerNorm, softmax, masking, GELU, copies) get relatively more expensive. GPU kernel launches are asynchronous, so CPU wall-clock hides launch costs. The ranking can change completely. We repeat the profile on a GPU (Kaggle/Colab) before trusting any "this op is the bottleneck" claim for the CUDA work.
+
+**Why it is designed this way.**
+- Each model component is wrapped in a named profiler scope with forward hooks; each op goes to the innermost scope that contains it. Plain op names alone would not tell "softmax in attention" from any other op.
+- Only self time is counted, so nothing is counted twice (an `aten::linear` contains an `addmm`).
+- 3 independent profiles per length, median reported, min/max kept in the CSV to show the noise.
+- Test `tests/test_profile_cpu.py` checks the categories, that ops land in the right category, that hooks are removed, and that our analytic matmul FLOP count equals PyTorch's `FlopCounterMode` exactly.
+
+**What the numbers say (this CPU, 12 threads, one machine, noisy).**
+
+| T | forward (unprofiled) | Linear layers (projections, feed-forward, head) | attention matmuls + softmax + other | LayerNorm | GELU |
+|---|---|---|---|---|---|
+| 64 | 76 ms | about 69% | about 10% | 11% | 6% |
+| 256 | 222 ms | about 76% | about 9% | 9% | 5% |
+| 1024 | 1319 ms | about 59% | about 25% | 5% | 7% |
+
+- On CPU, the Linear layers (feed-forward, output head, q/k/v/out projections) dominate, at 350 to 400 GFLOP/s achieved. They are not our kernel targets: cuBLAS is already close to optimal.
+- Attention's share grows with T (T x T work): at T = 1024 the two attention matmuls (11%), softmax (4%) and mask/scale/copies (10%) together are about 25%. This supports the attention kernel (step 8). Fusing mask, scale and softmax removes the "other" part entirely.
+- LayerNorm is 5 to 11%. It is memory-bound and made of many small ops (mean, var, sub, sqrt, div, mul, add), which is exactly what a fused kernel (step 7) removes. Whether it matters more on a GPU is unknown until we measure there.
+- The profile run itself barely changes timing (overhead ratio 0.9 to 1.01). At T = 1024 the profiled run was faster than the unprofiled one, which is just noise from only 3 iterations per repeat.
+
+**Shapes** (batch 1, T tokens, D = 768, 12 heads, V = 50257). Not new tensors, but the sizes that drive the cost: Linear weights `(D, D)` and `(4D, D)`; attention scores `(1, 12, T, T)` (12.6M floats = 50 MB at T = 1024); logits `(1, T, V)`.
+
+**Questions you should be able to answer.**
+1. Why is a CPU profile not enough to choose which ops to write CUDA kernels for? Name two reasons.
+2. Why does the share of attention grow with sequence length while the feed-forward share does not?
+3. Why do we count only self time per op, and what would go wrong if we summed total time?
+
+**Break it on purpose.** In `categorize`, check `aten::matmul` before `aten::linear` for attention ops. A Linear contains a matmul internally, so the projection time moves into "attention_matmuls" and the 4 q/k/v/out projections are mislabelled. Then `test_ops_land_in_the_right_category` or the category shares show it. Or delete `h.remove()` in `profile_forward`: `test_hooks_are_removed_after_profiling` fails.
