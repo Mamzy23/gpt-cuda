@@ -85,3 +85,18 @@
 **Also written this session:** v1 (`kernels/layernorm_v1.cu`, warp-shuffle reductions, v0 untouched), `tests/test_layernorm_v1_kernel.py`, benchmark and Kaggle runner extended to v1, LEARN entry 16. Local: 111 passed, 35 skipped. **v1 compiles and `tests/test_layernorm_v1_kernel.py` passes on the Kaggle T4 (20 passed in 2.25 s). The v1 benchmark numbers are not recorded yet.** Kaggle runner no longer installs the numpy pin.
 
 **Next goal:** run v1 on Kaggle (`bench/results/layernorm_bench_t4_v0_v1.csv`); compare v1 with v0 and `F.layer_norm`; that decides whether the serial-reduction hypothesis holds.
+## Session 7 (2026-12-05)
+**Done**
+- Recorded that LayerNorm v1's tests pass on the Kaggle T4 (20 passed in 2.25 s).
+- `kaggle/run_tests.py` now runs EVERY `tests/test_*_kernel.py` found on disk and fails loudly if a file ran no passing tests or any test was skipped (checked from the pytest junit XML), and requires every `bench/bench_*.py` to be registered in `BENCHES`. Checker tested locally on both the failing and passing paths.
+- Step 8, attention v0 written: `kernels/attention_v0.cu` (naive, one block per (b, h, query row), shared-memory score row, max-subtracted softmax, warp-shuffle reductions), `attention_v0` in `kernels/build.py`, `tests/test_attention_v0_kernel.py` (13 tests, tolerance 1e-4), `bench/bench_attention.py` (v0 vs unfused PyTorch vs SDPA default and each forced backend, with peak memory, writes a backend meta file), LEARN entry 17.
+- Local: 111 passed, 48 skipped (GPU tests skip without CUDA).
+- Caught a bad test before it ran: scaling q,k by 6 for the large-score test made PyTorch's own float32 differ from float64 by 2.5e-4. Replaced with a shifted-scores case (scores about 76 to 125, CPU float32 error about 3e-5).
+
+**Broken / open**
+- **Not done from the earlier request:** the v0+v1 LayerNorm benchmark CSV (`layernorm_bench_t4_v0_v1.csv`) and the real v1 numbers in LEARN/LOG are still missing; waiting for the CSV to be resent.
+- **`attention_v0.cu` has never been compiled or run** (no nvcc/GPU here). It may fail to build or fail tests. No attention numbers exist; which SDPA backend runs on the T4 is not yet known.
+- Risk: the 1e-4 tolerance on the large-score test and on T = 8192 is untested on a GPU.
+- Student has not yet answered the LEARN.md questions for entries 1 to 17.
+
+**Next goal:** run the new Kaggle script, record the attention v0 results and SDPA backend honestly, then attention v1 (tiled K/V reuse).
