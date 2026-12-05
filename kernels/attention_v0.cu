@@ -31,7 +31,7 @@
 //
 // Shared memory layout (dynamic, bytes): see the SMEM_* constants and the figure below.
 //   | q_s[64] | out_part[4*64] | warp_sums[8] | s_stat[2] | scores[T] |
-//   Everything except scores is a fixed 332 floats (1328 bytes). scores needs T floats.
+//   Everything except scores is a fixed 330 floats (1320 bytes). scores needs T floats.
 //   The limit MAX_T is explicit below and checked on the host, with a clear error.
 
 #include <torch/extension.h>
@@ -47,12 +47,12 @@ constexpr int NUM_WARPS = BLOCK_SIZE / WARP_SIZE; // 8
 constexpr int KEY_GROUPS = BLOCK_SIZE / HEAD_DIM; // 4: threads split the keys in phase 3
 
 // Shared memory budget. Default max dynamic shared memory per block is 48 KB on all
-// NVIDIA GPUs (more needs an opt-in call). 1328 bytes of fixed use + 4*MAX_T bytes of
-// scores must stay below that: MAX_T = 8192 gives 32768 + 1328 = 34096 bytes, well inside.
+// NVIDIA GPUs (more needs an opt-in call). 1320 bytes of fixed use + 4*MAX_T bytes of
+// scores must stay below that: MAX_T = 8192 gives 32768 + 1320 = 34088 bytes, well inside.
 // GPT-2's context is 1024, so this is generous. Larger T needs a different design (v2
 // processes keys in tiles and never holds a full row).
 constexpr int MAX_T = 8192;
-constexpr int FIXED_SMEM_FLOATS = HEAD_DIM + KEY_GROUPS * HEAD_DIM + NUM_WARPS + 2;  // 332
+constexpr int FIXED_SMEM_FLOATS = HEAD_DIM + KEY_GROUPS * HEAD_DIM + NUM_WARPS + 2;  // 330
 
 // ---- block reductions (warp shuffle, same pattern as layernorm_v1.cu) ----------------
 
