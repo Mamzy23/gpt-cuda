@@ -82,4 +82,6 @@
 - Kaggle numbers are from one session on one GPU; no run-to-run comparison across sessions yet.
 - Student has not yet answered the LEARN.md questions for entries 1 to 15.
 
-**Next goal:** v1 (warp-shuffle reductions), run on Kaggle, compare with v0 and `F.layer_norm`.
+**Also written this session, not yet run on a GPU:** v1 (`kernels/layernorm_v1.cu`, warp-shuffle reductions, v0 untouched), `tests/test_layernorm_v1_kernel.py`, benchmark and Kaggle runner extended to v1, LEARN entry 16. Local: 111 passed, 35 skipped. **v1 has never been compiled; there are no v1 numbers.** Kaggle runner no longer installs the numpy pin.
+
+**Next goal:** run v1 on Kaggle (`bench/results/layernorm_bench_t4_v0_v1.csv`); compare v1 with v0 and `F.layer_norm`; that decides whether the serial-reduction hypothesis holds.
