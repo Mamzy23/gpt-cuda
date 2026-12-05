@@ -22,7 +22,10 @@ REPO_DIR = Path(os.environ.get("REPO_DIR", "/kaggle/working/gpt-cuda"))
 # Every file matching this is run. Name new kernel test files tests/test_<name>_kernel.py.
 KERNEL_TEST_GLOB = "test_*_kernel.py"
 # bench script -> CSV it writes (in bench/results/). Every bench/bench_*.py must be listed.
-BENCHES = {"bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv"}
+BENCHES = {
+    "bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv",
+    "bench_attention.py": "attention_bench_t4_v0.csv",
+}
 
 
 def run(cmd, **kw):
@@ -81,6 +84,10 @@ def main() -> None:
         run([sys.executable, f"bench/{script}", "--out", str(out_csv)], cwd=repo, env=env)
         print("\nResults CSV:", out_csv)
         print(out_csv.read_text())
+        meta = out_csv.with_suffix(".meta.json")  # attention bench: which SDPA backend ran
+        if meta.exists():
+            print("Meta file:", meta)
+            print(meta.read_text())
     print("\nALL KERNEL TESTS PASSED AND ALL BENCHMARKS RAN.")
 
 
