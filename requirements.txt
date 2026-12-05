@@ -1,0 +1,11 @@
+# Third-party packages the project imports (model/, tests/, bench/), pinned to the
+# versions installed in .venv when this file was written. Standard library is not listed.
+# Install: pip install -r requirements.txt
+# torch: .venv has the CPU-only build (2.15.0+cpu). On Kaggle/Colab the CUDA build of
+# torch is preinstalled; use that one when compiling the kernels.
+torch==2.15.0
+numpy==2.5.5
+tiktoken==0.14.0
+safetensors==0.8.0
+requests==2.34.2
+pytest==9.2.0
