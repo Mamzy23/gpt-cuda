@@ -501,3 +501,26 @@ Greedy decoding is fluent but repeats itself (the second sentence copies the fir
 3. Why do we count only self time per op, and what would go wrong if we summed total time?
 
 **Break it on purpose.** In `categorize`, check `aten::matmul` before `aten::linear` for attention ops. A Linear contains a matmul internally, so the projection time moves into "attention_matmuls" and the 4 q/k/v/out projections are mislabelled. Then `test_ops_land_in_the_right_category` or the category shares show it. Or delete `h.remove()` in `profile_forward`: `test_hooks_are_removed_after_profiling` fails.
+## 15. Fused LayerNorm kernel v0 (`kernels/layernorm_v0.cu`)
+
+**What it does.** Computes the same LayerNorm as `model/layers.py` (`y = scale * (x - mean) / sqrt(var + eps) + shift`, biased variance) for a `(rows, D)` float32 matrix on the GPU, in ONE kernel launch instead of about 8 separate PyTorch ops. Forward pass only. `kernels/build.py` compiles it with `torch.utils.cpp_extension.load` and `layernorm_v0(x, scale, shift)` flattens `(B, T, D)` to `(B*T, D)`, calls it, and restores the shape.
+
+**Why it is designed this way.**
+- LayerNorm does very little arithmetic per byte it moves, so on a GPU it is limited by memory traffic, not compute. The unfused version reads and writes the whole tensor once per op. A fused kernel reads `x` and writes `y` once (the second read of the row hits the cache or is cheap). Fusion is the whole point.
+- **One block per row.** Every token's statistics depend only on its own D numbers (that is what LayerNorm is), so rows are independent and a block never needs another block's data. The grid size is `rows`.
+- **256 threads share a row.** Thread `t` handles elements `t, t+256, t+512, ...` (a strided loop). Neighbouring threads read neighbouring addresses, which the memory system combines (coalescing). D = 768 is 3 elements per thread. Sizes that are not a multiple of 256 work because the loop condition is `i < D`.
+- **Reductions (the naive part).** Each thread sums its own elements into a partial sum, writes it to `__shared__` memory, then thread 0 adds the 256 partials in a serial loop while 255 threads wait. It is correct and easy to read, and slow on purpose: v1 replaces it with warp shuffles.
+- `__syncthreads()` is a barrier for the block. It is needed after writing partials (thread 0 must not read before everyone wrote) and after thread 0 publishes the mean or rstd (everyone must not read before it is written). Missing one gives a race that only fails sometimes.
+- **Two-pass variance** (`mean`, then `sum((x-mean)^2)`) instead of `E[x^2] - E[x]^2`. The second formula subtracts two big nearly equal numbers when the mean is large and loses precision.
+- Compiled for the T4 only (`TORCH_CUDA_ARCH_LIST=7.5`) to keep the build short. The extension validates dtype, shape, device and contiguity with `TORCH_CHECK` so misuse raises a Python error instead of reading garbage memory.
+
+**Shapes.** `x: (B, T, D)` -> flattened `(rows = B*T, D)`; `scale, shift: (D,)`; output same shape as `x`. Launch: grid `(rows,)`, block `(256,)`, shared memory 256 floats + 2.
+
+**Status.** Tests (`tests/test_layernorm_kernel.py`, atol = rtol = 1e-5 against `F.layer_norm` and our `LayerNorm`) and the benchmark (`bench/bench_layernorm.py`) only run with a GPU. **No GPU numbers exist yet, so no speed claim is made.**
+
+**Questions you should be able to answer.**
+1. Why is LayerNorm memory-bound, and how does fusing it into one kernel make it faster?
+2. What would go wrong if you removed the second `__syncthreads()` (the one after thread 0 writes `s_mean`)?
+3. Why is thread 0 summing 256 partials in a loop slow, and what does a warp shuffle reduction change?
+
+**Break it on purpose.** Delete the first `__syncthreads()` (after `partial[tid] = sum`). Thread 0 can read partials that other threads have not written yet. The result is occasionally wrong (random, hard to reproduce), and `test_matches_F_layer_norm` may pass or fail from run to run. Rerun the test 20 times. This is why GPU races are dangerous.
