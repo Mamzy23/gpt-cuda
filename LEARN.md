@@ -563,7 +563,7 @@ So the serial part of v0 is gone: the only shared memory traffic is 8 floats, an
 
 **Shapes.** Same as v0: `(rows, D)` in, `(rows, D)` out; grid `(rows,)`, block `(256,)`; shared memory is now 8 + 2 floats instead of 256 + 2.
 
-**Status.** Written, not yet compiled or run. Tests are `tests/test_layernorm_v1_kernel.py` (adds D = 31, 32, 33, 1024 around the warp size, and a check that v1 agrees with v0). **No performance numbers for v1 exist yet.**
+**Status.** Builds and passes on a Kaggle Tesla T4: `tests/test_layernorm_v1_kernel.py` gives 20 passed in 2.25 s (adds D = 31, 32, 33, 1024 around the warp size, and a check that v1 agrees with v0). **No performance numbers for v1 are recorded here yet.**
 
 **Questions you should be able to answer.**
 1. What is a warp, and why can `__shfl_down_sync` skip shared memory and `__syncthreads()` inside one?
