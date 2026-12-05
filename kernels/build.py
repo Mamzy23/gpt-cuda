@@ -1,6 +1,6 @@
 """Build (JIT-compile) and load the CUDA extensions with torch.utils.cpp_extension.
 
-    python kernels/build.py          # compile layernorm_v0 and v1, run a tiny smoke check
+    python kernels/build.py          # compile layernorm v0/v1 and attention v0, run a tiny smoke check
 
 Needs an NVIDIA GPU and nvcc, so it only works on Kaggle/Colab, not on the CPU-only
 laptop. Importing this module is always safe (nothing is compiled at import time).
@@ -21,29 +21,29 @@ os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.5")
 _cache = {}
 
 
-def _load(version: str):
+def _load(stem: str):
     """Compile (first call; cached on disk afterwards) and return the extension module
-    for kernels/layernorm_<version>.cu."""
-    if version not in _cache:
+    for kernels/<stem>.cu, e.g. "layernorm_v0"."""
+    if stem not in _cache:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available: the kernels can only be built on a GPU machine.")
         from torch.utils.cpp_extension import load  # imported late: needs a working toolchain
 
-        _cache[version] = load(
-            name=f"layernorm_{version}_ext",
-            sources=[str(KERNELS_DIR / f"layernorm_{version}.cu")],
+        _cache[stem] = load(
+            name=f"{stem}_ext",
+            sources=[str(KERNELS_DIR / f"{stem}.cu")],
             extra_cuda_cflags=["-O3"],
             verbose=True,
         )
-    return _cache[version]
+    return _cache[stem]
 
 
 def load_layernorm_v0():
-    return _load("v0")
+    return _load("layernorm_v0")
 
 
 def load_layernorm_v1():
-    return _load("v1")
+    return _load("layernorm_v1")
 
 
 def _run(ext, x, scale, shift, eps):
@@ -64,6 +64,19 @@ def layernorm_v1(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps:
     return _run(load_layernorm_v1(), x, scale, shift, eps)
 
 
+def load_attention_v0():
+    return _load("attention_v0")
+
+
+def attention_v0(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Causal attention core softmax(q k^T / sqrt(Dh) + mask) v with the v0 (naive) kernel.
+
+    q, k, v: (B, H, T, 64) contiguous float32 CUDA tensors. Returns (B, H, T, 64).
+    No silent copies: non-contiguous input is rejected by the extension with an error.
+    """
+    return load_attention_v0().forward(q, k, v)
+
+
 if __name__ == "__main__":
     x = torch.randn(4, 16, 768, device="cuda")
     s, b = torch.ones(768, device="cuda"), torch.zeros(768, device="cuda")
@@ -71,3 +84,6 @@ if __name__ == "__main__":
     for name, fn in [("v0", layernorm_v0), ("v1", layernorm_v1)]:
         err = (fn(x, s, b) - ref).abs().max().item()
         print(f"{name} built OK, max abs diff vs F.layer_norm: {err:.2e}")
+    q, k, v = (torch.randn(2, 4, 100, 64, device="cuda") for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    print(f"attention_v0 built OK, max abs diff vs SDPA: {(attention_v0(q, k, v) - ref).abs().max().item():.2e}")
