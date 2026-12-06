@@ -571,10 +571,10 @@ So the serial part of v0 is gone: the only shared memory traffic is 8 floats, an
 | 32768 | 1.1782 | 1.0472 | 0.9624 | 4.1707 | 192.2 | 209.2 |
 
 - **v1 vs v0:** v1 is about 12 to 13% faster than v0 at 8192 and 32768 rows (time ratio 1.13 and 1.12 in this run; about 190 to 196 GB/s vs about 168 to 175 GB/s across Kaggle runs). So replacing the serial reduction helps, which supports (but does not prove) the hypothesis in entry 15 that the serial reduction was a real cost.
-- **v1 vs `F.layer_norm`:** v1 is still about 9 to 16% slower (this run: 12% at 8192 rows, 9% at 32768 rows; `F.layer_norm` reached about 209 to 225 GB/s across runs). **The remaining gap is unexplained.** Candidates, none measured: v1 reads the row from global memory several times (three passes), v1 does no `float4` vectorized loads, and the block shape (256 threads) may not suit D = 768. Fixing the reduction alone was not enough to match PyTorch.
+- **v1 vs `F.layer_norm`, three independent Kaggle runs:** v1 was 1.16x and 1.10x slower at 8192 and 32768 rows in run 1 (CSV not kept), 1.12x and 1.09x in run 2 (`layernorm_bench_t4_v0_v1.csv`), and 1.19x and 1.17x in run 3 (`layernorm_bench_t4_v0_v1_rerun.csv`): **about 9 to 19% slower**. `F.layer_norm` itself varied by about 6% between runs at 32768 rows (0.932, 0.962, 0.904 ms), which is a good part of that spread. The v1 gain over v0 was steady at about 12% (1.12x at both sizes in run 3). **The remaining gap is unexplained.** Candidates, none measured: v1 reads the row from global memory several times (three passes), v1 does no `float4` vectorized loads, and the block shape (256 threads) may not suit D = 768. Fixing the reduction alone was not enough to match PyTorch.
 - **v1 vs our unfused LayerNorm:** about 4x faster (4.06x and 3.98x in this run).
 - **Not reliable: the 1024-row numbers.** `F.layer_norm` at 1024 rows measured 0.041, 0.048 and 0.033 ms in three different runs, and v1's median (0.0528) is far from its own minimum (0.0400) in this run. Do not quote any 1024-row comparison. The 128-row numbers are all within about 1 ms of launch overhead and show no meaningful difference.
-- One GPU model, one session per run, 7 repeats each; run-to-run variation is the reason for quoting ranges.
+- One GPU model, one Kaggle session per run, 7 repeats each; run-to-run variation is the reason for quoting ranges. The remaining gap is still unexplained.
 
 **Questions you should be able to answer.**
 1. What is a warp, and why can `__shfl_down_sync` skip shared memory and `__syncthreads()` inside one?
@@ -635,7 +635,7 @@ Total bytes = `(330 + T) * 4`. At T = 1024 that is 5,416 bytes. The default limi
 - **v0 is slower than everything**, about 5x slower than our own unfused PyTorch attention and 16x to 23x slower than SDPA at T = 256 to 1024. It is a baseline, and it is a slow one.
 - **Time grows about 4x per doubling of T** at large T (3.92x from 256 to 512, 3.98x from 512 to 1024), as expected from quadratic work.
 - **Peak extra memory at T = 1024:** v0 12 MB, SDPA 12 MB, unfused 397 MB (about 33x more than v0). The 12 MB is just the output tensor (4 x 12 x 1024 x 64 x 4 bytes). So fusion does avoid materializing the `(B, H, T, T)` score matrix in global memory even though v0 is slow.
-- **Do not quote the T = 128 row for `cuda_v0`:** median 2.32 ms, min 0.94 ms, max 2.50 ms. That spread means the measurement is unstable, so no ratio at T = 128 is reported.
+- **Do not quote the T = 128 row for `cuda_v0`:** median 2.32 ms, min 0.94 ms, max 2.50 ms in this run, and a median of 1.34 ms in a second run (`attention_bench_t4_v0_v1.csv`). That spread means the measurement is unstable, so no ratio at T = 128 is reported. (The T = 256 to 1024 v0 times reproduced within about 1.5% between the two runs.)
 - **Which "SDPA" this is.** On the T4 (sm75) PyTorch's FlashAttention backend is **unavailable** (it needs sm80 or newer), and so is the cuDNN attention backend. The default `F.scaled_dot_product_attention` ran PyTorch's **CUTLASS memory-efficient attention kernel** (`fmha_cutlassF_f32_aligned_64x64_rf_sm75`, backend `EFFICIENT_ATTENTION`); forcing that backend gives the same timing. Every "SDPA" number here is that kernel. It is not FlashAttention, and I will not call it that.
 - **The causes of v0's slowness listed below are hypotheses.** I have not profiled v0. Re-reading K and V from global memory for every query row, one query row per block, and uncoalesced K reads all fit the numbers, but nothing here has isolated them. Attention v1 changes the first one on purpose, so measuring v1 tests that hypothesis.
 
@@ -706,7 +706,21 @@ The K tile has a row stride of **65 floats, not 64**. Lane `c` reads K row `c` a
 - **The T <= 1200 limit:** removing it needs the online softmax of v2, which stops holding full rows.
 - Even a fully optimised version has to be compared with PyTorch's CUTLASS memory-efficient kernel (entry 17), which is the SDPA we can actually compare against on this GPU. It is not FlashAttention.
 
-**Status.** Written; `tests/test_attention_v1_kernel.py` written (T = 1, 7, 8, 9, 31, 32, 33, 65, 100, 1000, 1024, comparisons with SDPA, the plain formula and v0 at tolerance 1e-4, causal check across a block and tile boundary, large-score stability, limit and error cases). **Not yet compiled or run on a GPU. No numbers.**
+**Results on a Tesla T4** (Kaggle, torch 2.11.0+cu130; B = 4, H = 12, Dh = 64, float32, causal; `bench/results/attention_bench_t4_v0_v1.csv`). `tests/test_attention_v1_kernel.py`: 21 passed, including `test_accepts_longest_allowed_sequence` (T = 1200). The 48,768-byte shared-memory launch at the limit worked on the T4 without any opt-in.
+
+| T | v0 (ms) | **v1 (ms)** | unfused PyTorch (ms) | SDPA, CUTLASS mem-efficient (ms) | v0 / v1 | unfused / v1 | v1 / SDPA |
+|---|---|---|---|---|---|---|---|
+| 128 | 1.34 (unreliable) | 0.190 | 0.210 | 0.0754 | not quoted | 1.11x | 2.5x slower |
+| 256 | 3.552 | 0.616 | 0.685 | 0.230 | 5.8x | 1.11x | 2.7x slower |
+| 512 | 13.93 | 2.293 | 2.647 | 0.713 | 6.1x | 1.16x | 3.2x slower |
+| 1024 | 55.54 | 10.31 | 10.71 | 2.544 | 5.4x | 1.04x | 4.05x slower |
+
+- **v1 is 5.4x to 6.1x faster than v0** at T = 256 to 1024. That is the effect of reusing each K/V tile for 8 query rows (analytical estimate of the reduction in requests: 7.8x; the measured time ratio is a different quantity and I did not isolate it).
+- **v1 is only 1.04x to 1.16x faster than our unfused PyTorch attention**, essentially parity at T = 1024 (10.31 vs 10.71 ms), but uses **12 MB of peak extra memory against 397 MB** (unfused). So v1 is a memory win and roughly a speed tie.
+- **v1 is still 2.5x (T = 128), 2.7x (256), 3.2x (512) and 4.05x (1024) slower than PyTorch's CUTLASS memory-efficient SDPA kernel**, and the gap grows with T. That SDPA is `fmha_cutlassF_f32_aligned_64x64_rf_sm75`; **FlashAttention is not available on sm75** and is not the baseline.
+- **The causes of the remaining gap are not measured.** Hypotheses: several passes over the score rows in shared memory (scores written, re-read for exp, re-read again for the weighted sum); one warp per query row with no register blocking (2 shared-memory reads per FMA in the dot product); no online softmax, so a whole row of scores must be stored; low occupancy from 43 KB of shared memory per block at T = 1024. I have profiled none of these.
+- v1 supports only **T <= 1200**, because whole score rows live in shared memory.
+- Timing noise: v1 at T = 256 had a median of 0.616 ms but a minimum of 0.485 ms, so treat that row as approximate.
 
 **Questions you should be able to answer.**
 1. Why does processing 8 query rows per block reduce global-memory reads by about 8x, and why is the real ratio (7.8x) slightly lower?
