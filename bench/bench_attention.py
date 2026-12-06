@@ -1,13 +1,15 @@
-"""Time our CUDA attention kernel (v0) against our unfused PyTorch attention core and
+"""Time our CUDA attention kernels (v0 naive, v1 tiled) against our unfused PyTorch attention core and
 against F.scaled_dot_product_attention (SDPA), and record peak extra GPU memory.
 
-    python bench/bench_attention.py --out bench/results/attention_bench_t4_v0.csv
+    python bench/bench_attention.py --out bench/results/attention_bench_t4_v0_v1.csv
 
 Needs a CUDA GPU (run on Kaggle via kaggle/run_tests.py). Writes the CSV plus a sidecar
 <name>.meta.json describing which SDPA backends exist on this GPU.
 
 WHAT IS COMPARED (all float32, causal, B=4, H=12, Dh=64, T = 128..1024):
-  cuda_v0              our kernel, kernels/attention_v0.cu
+  cuda_v0              our naive kernel, kernels/attention_v0.cu (one block per query row)
+  cuda_v1              our tiled kernel, kernels/attention_v1.cu (8 query rows per block, K/V
+                       streamed through shared memory in 32-key tiles; T <= 1200)
   unfused (PyTorch)    the core of model/attention.py: q@k^T, scale, mask, softmax, @v.
                        Materializes the full (B,H,T,T) score matrix (several times).
   sdpa (default)       F.scaled_dot_product_attention(is_causal=True) with PyTorch's own choice
@@ -103,9 +105,9 @@ def probe_sdpa_backends(q, k, v):
             works[name] = "not in this PyTorch"
             continue
         try:
-            # Only THESE probe calls are silenced: when a backend cannot run, PyTorch prints a
-            # UserWarning explaining why (which also lands in `works` below via the exception),
-            # and those warnings would bury real errors. The timed calls stay unfiltered.
+            # Only THESE probe calls are silenced: when a backend cannot run, PyTorch prints
+            # UserWarnings explaining why, and they would bury real errors. The exception text
+            # is still recorded in `works`. The timed calls stay unfiltered.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 with sdpa_kernel(backend):
@@ -134,12 +136,12 @@ def probe_sdpa_backends(q, k, v):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=RESULTS / "attention_bench.csv")
+    ap.add_argument("--out", type=Path, default=RESULTS / "attention_bench_v0_v1.csv")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         sys.exit("No CUDA GPU available: run this on Kaggle/Colab.")
 
-    from kernels.build import attention_v0
+    from kernels.build import attention_v0, attention_v1
 
     dev = torch.cuda.get_device_name()
     print(f"device: {dev}  torch {torch.__version__}  B={B} H={H} Dh={DH}")
@@ -155,6 +157,7 @@ def main() -> None:
 
             impls = {
                 "cuda_v0": (lambda: attention_v0(q, k, v), ""),
+                "cuda_v1": (lambda: attention_v1(q, k, v), ""),
                 "unfused (PyTorch)": (lambda: unfused_attention(q, k, v), "materializes (B,H,T,T) scores"),
                 "sdpa (default)": (lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True), f"ran: {guess}"),
             }
@@ -170,7 +173,8 @@ def main() -> None:
 
             # never time a wrong kernel
             ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            torch.testing.assert_close(impls["cuda_v0"][0](), ref, atol=1e-4, rtol=1e-4)
+            for k_name in ("cuda_v0", "cuda_v1"):
+                torch.testing.assert_close(impls[k_name][0](), ref, atol=1e-4, rtol=1e-4)
 
             for name, (fn, note) in impls.items():
                 ms = time_ms(fn)
