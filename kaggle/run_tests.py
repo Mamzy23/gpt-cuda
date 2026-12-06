@@ -41,10 +41,13 @@ REEXEC_FLAG = "GPT_CUDA_RUNNER_RESTARTED"
 
 # Every file matching this is run. Name new kernel test files tests/test_<name>_kernel.py.
 KERNEL_TEST_GLOB = "test_*_kernel.py"
-# bench script -> CSV it writes (into RESULTS_DIR). Every bench/bench_*.py must be listed.
+# script -> CSV it writes (into RESULTS_DIR). Every bench/bench_*.py and bench/profile_gpu.py
+# must be listed. (bench/profile_cpu.py is the CPU profile and does not run here.)
 BENCHES = {
-    "bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv",
-    "bench_attention.py": "attention_bench_t4_v0_v1_v2.csv",
+    "bench_layernorm.py": "layernorm_bench_t4_v0_v1_rerun3.csv",
+    "bench_attention.py": "attention_bench_t4_v0_v1_v2_rerun.csv",
+    "bench_model.py": "model_bench_t4.csv",
+    "profile_gpu.py": "profile_gpu_t4.csv",
 }
 
 
@@ -129,9 +132,9 @@ def check_test_file_ran(junit: Path, test_file: str) -> None:
 
 
 def check_registry(repo: Path) -> list:
-    found = sorted(p.name for p in (repo / "bench").glob("bench_*.py"))
+    found = sorted(p.name for p in [*(repo / "bench").glob("bench_*.py"), *(repo / "bench").glob("profile_gpu*.py")])
     if found != sorted(BENCHES):
-        raise StepFailed("check", f"bench scripts on disk {found} != registered in run_tests.py {sorted(BENCHES)}")
+        raise StepFailed("check", f"bench/profile scripts on disk {found} != registered in run_tests.py {sorted(BENCHES)}")
     tests = sorted(p.name for p in (repo / "tests").glob(KERNEL_TEST_GLOB))
     if not tests:
         raise StepFailed("check", f"no files match tests/{KERNEL_TEST_GLOB}")
@@ -174,6 +177,14 @@ def run_all(repo: Path, results: Path, written: list) -> None:
 
     with step("build all kernels + smoke check (kernels/build.py)"):
         run([sys.executable, "kernels/build.py"], cwd=repo, env=env)
+
+    with step("download GPT-2 weights (pinned commit, SHA-256 verified)"):
+        # tests/test_model_fast_kernel.py compares generation with the REAL weights. A failure
+        # here stops the run with FAILED; it never turns into a skipped test.
+        run([sys.executable, "-c",
+             "from model.load_weights import download_gpt2, sha256_of, GPT2_SHA256; "
+             "p = download_gpt2(); assert sha256_of(p) == GPT2_SHA256, 'checksum mismatch'; "
+             "print('weights verified:', p, p.stat().st_size, 'bytes')"], cwd=repo, env=env)
 
     for name in tests:  # EVERY kernel test file found on disk, one step each
         with step(f"tests/{name}"):
