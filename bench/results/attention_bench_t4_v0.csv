@@ -1,0 +1,17 @@
+device,B,H,T,Dh,impl,median_ms,min_ms,max_ms,peak_extra_MB,note
+Tesla T4,4,12,128,64,cuda_v0,2.3205,0.9375,2.497,1.5,
+Tesla T4,4,12,128,64,unfused (PyTorch),0.204,0.2028,0.2362,7.5,"materializes (B,H,T,T) scores"
+Tesla T4,4,12,128,64,sdpa (default),0.0723,0.0706,0.0736,1.5,ran: EFFICIENT_ATTENTION
+Tesla T4,4,12,128,64,sdpa[EFFICIENT_ATTENTION],0.0769,0.0756,0.0977,1.5,forced backend
+Tesla T4,4,12,256,64,cuda_v0,3.5185,3.517,3.6031,3.0,
+Tesla T4,4,12,256,64,unfused (PyTorch),0.6713,0.6681,0.6837,27.1,"materializes (B,H,T,T) scores"
+Tesla T4,4,12,256,64,sdpa (default),0.2195,0.2165,0.229,3.0,ran: EFFICIENT_ATTENTION
+Tesla T4,4,12,256,64,sdpa[EFFICIENT_ATTENTION],0.2171,0.2159,0.2185,3.0,forced backend
+Tesla T4,4,12,512,64,cuda_v0,13.8062,13.8047,13.9913,6.0,
+Tesla T4,4,12,512,64,unfused (PyTorch),2.6092,2.5515,2.6193,102.2,"materializes (B,H,T,T) scores"
+Tesla T4,4,12,512,64,sdpa (default),0.6815,0.6776,0.7097,6.0,ran: EFFICIENT_ATTENTION
+Tesla T4,4,12,512,64,sdpa[EFFICIENT_ATTENTION],0.6759,0.663,0.6836,6.0,forced backend
+Tesla T4,4,12,1024,64,cuda_v0,54.9296,54.7447,54.9721,12.0,
+Tesla T4,4,12,1024,64,unfused (PyTorch),10.5658,10.5484,10.5796,397.0,"materializes (B,H,T,T) scores"
+Tesla T4,4,12,1024,64,sdpa (default),2.4108,2.3759,2.4319,12.0,ran: EFFICIENT_ATTENTION
+Tesla T4,4,12,1024,64,sdpa[EFFICIENT_ATTENTION],2.4326,2.3546,2.4612,12.0,forced backend
