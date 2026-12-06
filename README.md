@@ -176,3 +176,5 @@ LOG.md     session log
 
 The model follows Sebastian Raschka's book "Build a Large Language Model (From Scratch)" and the accompanying repository rasbt/LLMs-from-scratch, which is also the
 reference our outputs are compared against. The code in `model/` was written for this project and not copied from it. The kernels, tests, benchmarks and the Kaggle runner were written for this project.
+
+This project is released under Apache-2.0 (see LICENSE).
