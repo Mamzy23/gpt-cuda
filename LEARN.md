@@ -645,3 +645,72 @@ Total bytes = `(330 + T) * 4`. At T = 1024 that is 5,416 bytes. The default limi
 3. Why is this kernel slow even though it never writes the score matrix to global memory? Name two reasons.
 
 **Break it on purpose.** (a) In phase 2, replace `expf(scores[j] - row_max)` with `expf(scores[j])`: ordinary inputs still pass, but `test_large_magnitude_scores_are_stable` fails with NaN. (b) Change the loop bound `j <= i` to `j < T` in phase 1 and 2: the mask is gone, and `test_causal_future_keys_and_values_do_not_matter` and the comparison with SDPA both fail.
+
+## 18. CUDA attention v1, tiled (`kernels/attention_v1.cu`)
+
+**What it does.** Same function as v0 (entry 17): causal attention core `softmax(Q K^T / sqrt(64) + mask) V` for float32 `(B, H, T, 64)` tensors, forward only, same Python call `attention_v1(q, k, v)`. The difference is how K and V are read. **It is not compiled or run yet, so there are no timings and no speed claim.**
+
+**How tiling works.** v0 gave each query row its own block, and every block streamed the keys and values it needed from global memory. Neighbouring rows read almost the same K and V, but nothing was shared. v1 gives a block **Br = 8 consecutive query rows** and walks through K (then V) in **tiles of Bc = 32 keys**:
+1. all 256 threads cooperatively copy one tile of 32 K rows from global to shared memory (coalesced reads);
+2. all 8 query rows of the block compute their scores against that same tile from shared memory;
+3. next tile.
+Each global load of a tile now serves 8 rows instead of 1. Tiles that lie entirely above the causal diagonal of the block's last row are never loaded or computed (the `n_tiles` bound). Inside a diagonal tile the mask is still "do not compute keys `j > i`".
+
+**Thread mapping.** 256 threads = 8 warps; **warp `r` owns query row `i0 + r`**, lane `c` handles key `j0 + c` of the tile (scores) and output dims `c` and `c + 32` (weighted sum over V). Because a warp owns a whole row, the row max and the row sum are warp-shuffle reductions (`__shfl_xor_sync`, which leaves the result in every lane): no block-wide barrier and no shared scratch for them. Lane `c` later reads back exactly the scores it wrote itself, so phase 2 needs no synchronization at all.
+
+**Softmax stays exact (not online).** The block keeps its 8 full score rows in shared memory, subtracts the row max, exponentiates, sums, and normalizes at the end (multiply by `1/sum`). Online softmax (never holding a full row, rescaling as the max changes) is v2. The price of exactness is the shared-memory cost of `8 * T` floats, which limits T.
+
+**Shared-memory layout and byte count** (dynamic, one allocation per block):
+
+```
+| q_s [8*64]  | tile [32*65]            | scores [8*T]            |
+|  2,048 B    |  8,320 B                |  32 * T bytes           |
+   query rows    K tile (stride 65) or     the 8 score rows, row r
+                 V tile (stride 64)        starts at r*T
+```
+
+Total = 10,368 + 32 T bytes. T = 128: 14,464 B. **T = 1024: 43,136 B.** The default limit per block is 49,152 B (48 KB), so T <= 1212; the code caps at **MAX_T = 1200** (48,768 B, about 384 B of margin) and raises a clear "too large" error above it. T = 1024 (GPT-2's context) is supported.
+
+The K tile has a row stride of **65 floats, not 64**. Lane `c` reads K row `c` at address `c*65 + d`; with stride 64 all 32 lanes would hit the same shared-memory bank at the same `d` (a 32-way bank conflict, so 32x slower reads), with 65 the banks are `(c + d) % 32`, all different. The query row is read at one address by the whole warp (a broadcast, free). V tiles use stride 64 in the same buffer and are read as `tile[jj*64 + lane]`, consecutive addresses across lanes, also conflict-free.
+
+**Why Br = 8 and Bc = 32** (against the 48 KB budget):
+- **Bc = 32** = one key per lane, so the K tile is exactly one warp wide. A tile costs `32*65*4 = 8,320 B`. Bc = 64 would cost 16,640 B, which leaves room for only `(49,152 - 2,048 - 16,640) / 32 = 952` score columns: **T = 1024 would not fit**.
+- **Br = 8** = one warp per row = 256 threads per block, and 8x reuse of every K/V tile. The scores cost `Br * T * 4` bytes: Br = 16 would need `16 * 1024 * 4 = 65,536 B` for scores alone, which exceeds 48 KB at T = 1024. Br = 8 is the largest power of two that fits T = 1024. Br = 4 would fit longer T (about 2,400) but halves the reuse and leaves only 4 warps per block.
+- So (8, 32) is the largest reuse that still supports T = 1024 within 48 KB. It is a choice made on paper; I have not tried other values.
+
+**Shapes.**
+
+| Tensor | Shape |
+|---|---|
+| `q`, `k`, `v` in | `(B, H, T, 64)`, contiguous |
+| grid | `(ceil(T/8), B*H)` blocks, 256 threads each |
+| block's query rows | `(8, 64)` in shared memory |
+| tile | `(32, 65)` for K, `(32, 64)` for V |
+| scores | `(8, T)` in shared memory |
+| `out` | `(B, H, T, 64)` |
+
+**Analytical global-memory reads (K and V floats *requested* from global memory), T = 1024, one head.** These are counts of requests derived from the code, not measured DRAM traffic; the L2 cache absorbs some of them in both versions.
+- **v0:** row `i` requests `(i+1) * 64 * 2` floats. Summed over all rows: `128 * (1 + 2 + ... + 1024) = 128 * 524,800 = 67,174,400` floats, an average of 65,600 per output row (last row `i = 1023`: 131,072; first row: 128).
+- **v1:** the block with rows `8b .. 8b+7` loads `floor((8b+7)/32) + 1` tiles of 4,096 floats (32 K rows + 32 V rows). Summed over the 128 blocks: `2,112 tiles * 4,096 = 8,650,752` floats, an average of 8,448 per output row (last row: 32 tiles * 4,096 / 8 = 16,384).
+- Ratio over the whole head: `67,174,400 / 8,650,752 = 7.8x` fewer requests (close to Br = 8; the loss is the partly empty tiles on the diagonal).
+- **It is worse for the first rows:** row 0 needs 1 key but its block loads a whole 32-key tile, `4,096 / 8 = 512` floats against v0's 128. Tile granularity wastes work near the start.
+- Both versions also read Q (64 floats per row) and write the output (64 floats per row). For comparison, reading every K and V element exactly once per head would be `1024 * 128 = 131,072` floats, so v1 still requests about 66x that, and v0 about 512x. Multiply by `B*H = 48` for the benchmark.
+
+**What could still limit v1's performance** (all hypotheses, none measured):
+- **Occupancy:** 43 KB of shared memory per block at T = 1024 means one block (8 warps) per SM on a T4, which is few warps to hide memory latency.
+- **No overlap of loading and computing:** each tile is loaded, then a barrier, then computed, then another barrier; nothing is prefetched (no double buffering).
+- **Dot product speed:** each FMA reads two values from shared memory (`q` and `k`) and nothing is kept in registers across keys (no register blocking).
+- **Load imbalance:** the last blocks of a sequence do up to 32x the tile work of the first ones; the first blocks finish early.
+- **Wasted work at the diagonal:** the last tile of each block is partly masked, and lanes with `j > i` idle during phase 1.
+- **No tensor cores**, and `expf` plus the 2-pass structure over the scores in shared memory.
+- **The T <= 1200 limit:** removing it needs the online softmax of v2, which stops holding full rows.
+- Even a fully optimised version has to be compared with PyTorch's CUTLASS memory-efficient kernel (entry 17), which is the SDPA we can actually compare against on this GPU. It is not FlashAttention.
+
+**Status.** Written; `tests/test_attention_v1_kernel.py` written (T = 1, 7, 8, 9, 31, 32, 33, 65, 100, 1000, 1024, comparisons with SDPA, the plain formula and v0 at tolerance 1e-4, causal check across a block and tile boundary, large-score stability, limit and error cases). **Not yet compiled or run on a GPU. No numbers.**
+
+**Questions you should be able to answer.**
+1. Why does processing 8 query rows per block reduce global-memory reads by about 8x, and why is the real ratio (7.8x) slightly lower?
+2. What is a bank conflict, and why does a row stride of 65 instead of 64 remove it for the K tile?
+3. Why is the maximum T 1200 here but 8192 in v0? What would change that limit?
+
+**Break it on purpose.** (a) Set `K_STRIDE` to `HEAD_DIM` (64): results stay correct, but every K-tile read becomes a 32-way bank conflict, so phase 1 should get slower (measure it on Kaggle; this is a prediction, not a result). (b) Remove the `__syncthreads()` between loading a tile and using it: warps compute on a half-loaded tile, so the output is wrong, but only sometimes. (c) Remove the `j <= limit` check in phase 1: causality breaks and `test_causal_future_keys_and_values_do_not_matter` fails.
