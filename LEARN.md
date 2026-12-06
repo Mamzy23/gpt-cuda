@@ -571,7 +571,7 @@ So the serial part of v0 is gone: the only shared memory traffic is 8 floats, an
 | 32768 | 1.1782 | 1.0472 | 0.9624 | 4.1707 | 192.2 | 209.2 |
 
 - **v1 vs v0:** v1 is about 12 to 13% faster than v0 at 8192 and 32768 rows (time ratio 1.13 and 1.12 in this run; about 190 to 196 GB/s vs about 168 to 175 GB/s across Kaggle runs). So replacing the serial reduction helps, which supports (but does not prove) the hypothesis in entry 15 that the serial reduction was a real cost.
-- **v1 vs `F.layer_norm`, three independent Kaggle runs:** v1 was 1.16x and 1.10x slower at 8192 and 32768 rows in run 1 (CSV not kept), 1.12x and 1.09x in run 2 (`layernorm_bench_t4_v0_v1.csv`), and 1.19x and 1.17x in run 3 (`layernorm_bench_t4_v0_v1_rerun.csv`): **about 9 to 19% slower**. `F.layer_norm` itself varied by about 6% between runs at 32768 rows (0.932, 0.962, 0.904 ms), which is a good part of that spread. The v1 gain over v0 was steady at about 12% (1.12x at both sizes in run 3). **The remaining gap is unexplained.** Candidates, none measured: v1 reads the row from global memory several times (three passes), v1 does no `float4` vectorized loads, and the block shape (256 threads) may not suit D = 768. Fixing the reduction alone was not enough to match PyTorch.
+- **v1 vs `F.layer_norm`, four independent Kaggle runs:** v1 was 1.16x and 1.10x slower at 8192 and 32768 rows in run 1 (CSV not kept), 1.12x and 1.09x in run 2 (`layernorm_bench_t4_v0_v1.csv`), 1.19x and 1.17x in run 3 (`layernorm_bench_t4_v0_v1_rerun.csv`), and 1.17x and 1.19x in run 4 (`layernorm_bench_t4_v0_v1_rerun2.csv`): **about 9 to 19% slower** (range 1.09x to 1.19x). `F.layer_norm` itself varied by about 14% between runs at 32768 rows (0.932, 0.962, 0.904, 0.841 ms), so precise gaps should not be quoted; that variation is a good part of the spread. The v1 gain over v0 was steady at about 12 to 13% (1.13x at both sizes in run 4). **The remaining gap is unexplained.** Candidates, none measured: v1 reads the row from global memory several times (three passes), v1 does no `float4` vectorized loads, and the block shape (256 threads) may not suit D = 768. Fixing the reduction alone was not enough to match PyTorch.
 - **v1 vs our unfused LayerNorm:** about 4x faster (4.06x and 3.98x in this run).
 - **Not reliable: the 1024-row numbers.** `F.layer_norm` at 1024 rows measured 0.041, 0.048 and 0.033 ms in three different runs, and v1's median (0.0528) is far from its own minimum (0.0400) in this run. Do not quote any 1024-row comparison. The 128-row numbers are all within about 1 ms of launch overhead and show no meaningful difference.
 - One GPU model, one Kaggle session per run, 7 repeats each; run-to-run variation is the reason for quoting ranges. The remaining gap is still unexplained.
@@ -635,7 +635,7 @@ Total bytes = `(330 + T) * 4`. At T = 1024 that is 5,416 bytes. The default limi
 - **v0 is slower than everything**, about 5x slower than our own unfused PyTorch attention and 16x to 23x slower than SDPA at T = 256 to 1024. It is a baseline, and it is a slow one.
 - **Time grows about 4x per doubling of T** at large T (3.92x from 256 to 512, 3.98x from 512 to 1024), as expected from quadratic work.
 - **Peak extra memory at T = 1024:** v0 12 MB, SDPA 12 MB, unfused 397 MB (about 33x more than v0). The 12 MB is just the output tensor (4 x 12 x 1024 x 64 x 4 bytes). So fusion does avoid materializing the `(B, H, T, T)` score matrix in global memory even though v0 is slow.
-- **Do not quote the T = 128 row for `cuda_v0`:** median 2.32 ms, min 0.94 ms, max 2.50 ms in this run, and a median of 1.34 ms in a second run (`attention_bench_t4_v0_v1.csv`). That spread means the measurement is unstable, so no ratio at T = 128 is reported. (The T = 256 to 1024 v0 times reproduced within about 1.5% between the two runs.)
+- **Do not quote the T = 128 row for `cuda_v0`:** median 2.32 ms, min 0.94 ms, max 2.50 ms in this run, a median of 1.34 ms in a second run (`attention_bench_t4_v0_v1.csv`), and a median of 2.50 ms (min 1.00 ms) in a third (`attention_bench_t4_v0_v1_v2.csv`). That spread means the measurement is unstable, so no ratio at T = 128 is reported. (The T = 256 to 1024 v0 times reproduced within about 1.5% between the two runs.)
 - **Which "SDPA" this is.** On the T4 (sm75) PyTorch's FlashAttention backend is **unavailable** (it needs sm80 or newer), and so is the cuDNN attention backend. The default `F.scaled_dot_product_attention` ran PyTorch's **CUTLASS memory-efficient attention kernel** (`fmha_cutlassF_f32_aligned_64x64_rf_sm75`, backend `EFFICIENT_ATTENTION`); forcing that backend gives the same timing. Every "SDPA" number here is that kernel. It is not FlashAttention, and I will not call it that.
 - **The causes of v0's slowness listed below are hypotheses.** I have not profiled v0. Re-reading K and V from global memory for every query row, one query row per block, and uncoalesced K reads all fit the numbers, but nothing here has isolated them. Attention v1 changes the first one on purpose, so measuring v1 tests that hypothesis.
 
@@ -731,7 +731,7 @@ The K tile has a row stride of **65 floats, not 64**. Lane `c` reads K row `c` a
 
 ## 19. CUDA attention v2: online softmax and register blocking (`kernels/attention_v2.cu`)
 
-**What it does.** Same function as v0 and v1 (entries 17, 18): causal attention core for float32 `(B, H, T, 64)` tensors, forward only, `attention_v2(q, k, v)`. The new things: (1) the softmax is computed **online**, so no score row is ever stored for the whole sequence and the `T <= 1200` limit of v1 disappears; (2) each thread computes a small **patch** of results in registers instead of one number. **It is not compiled or run on a GPU yet: no timings, no speed claim.** The algorithm and index arithmetic were checked with a literal CPU transliteration of the kernel (max error against float64 about 4e-7, including the rescale cases), which can not find CUDA syntax errors or races.
+**What it does.** Same function as v0 and v1 (entries 17, 18): causal attention core for float32 `(B, H, T, 64)` tensors, forward only, `attention_v2(q, k, v)`. The new things: (1) the softmax is computed **online**, so no score row is ever stored for the whole sequence and the `T <= 1200` limit of v1 disappears; (2) each thread computes a small **patch** of results in registers instead of one number. It built on the first Kaggle attempt and passes all 26 tests; measured results are in "Results on a Tesla T4" below. Before the GPU run, the algorithm and index arithmetic had been checked with a literal CPU transliteration of the kernel (max error against float64 about 4e-7, including the rescale cases).
 
 **Online softmax, derived step by step.** For one query row with scores `s_j`, the exact softmax output is `sum_j exp(s_j - m) v_j / sum_j exp(s_j - m)` with `m = max_j s_j`. We do not know `m` until we have seen every key, but we want to process keys tile by tile. So keep three running quantities for the keys seen so far: `m` (max), `l` (sum of `exp(s - m)`), `O` (sum of `exp(s - m) * v`). When a new tile arrives with tile max `m_t`:
 
@@ -759,7 +759,7 @@ and at the end `out = O / l`.
 - **Output** (64 x 64): thread `(ty, tx)` owns a **4 x 4 patch**: rows `ty*4 .. +3`, dims `tx*4 .. +3`, read from V as one `float4`. 16 accumulators that persist across all tiles.
 - **Register blocking = arithmetic intensity.** One step of the dot product loads 4 q values and 2 k values (6 shared-memory loads) for 8 FMAs: 1.33 FMA per load. v1 did 1 FMA per 2 loads (0.5). The P x V step loads 4 probabilities and one `float4` (5 load instructions) for 16 FMAs.
 - **Row statistics.** The 16 threads with the same `ty` hold different columns of the same 4 rows, and a half-warp is exactly 16 consecutive lanes, so the tile row max is a 4-step `__shfl_xor_sync` reduction (offsets 8, 4, 2, 1) within a half-warp; all 16 lanes get the answer and keep an identical `m`. The row sum `l` is not reduced per tile: each thread keeps a partial sum over its own columns, rescaled by the same `alpha`, and the 16 partial sums are added once at the end.
-- **Registers (estimate, not measured):** 8 scores + 16 output + 4 `m` + 4 `l` + 4 `alpha` + temporaries and addresses, about 60 to 80 per thread. The Kaggle build prints the real number and any spills (`ptxas -v`); I will not quote one before I see it.
+- **Registers (measured by `ptxas -v` on the Kaggle build): 191 per thread, 0 bytes of spill stores and loads, 41,600 bytes of shared memory.** My paper estimate of 60 to 80 registers was far too low. The likely reason is that `#pragma unroll` on the 64-step dot-product loop lets the compiler hoist many shared-memory loads ahead of the FMAs, but I did not inspect the SASS to confirm. 256 threads x 191 = 48,896 of the SM's 65,536 registers, so registers alone allow one resident block per SM (a second would need about 97,800).
 
 **Shared-memory layout** (static, fixed size, independent of T):
 
@@ -787,7 +787,7 @@ and at the end `out = O / l`.
 | `out` | `(B, H, T, 64)` |
 
 **What could still limit v2's performance** (hypotheses; nothing here is measured):
-- **Occupancy:** 41.6 KB of shared memory per block probably allows only one block (8 warps) per SM; whether registers allow more is unknown until `ptxas` reports.
+- **Occupancy (hypothesis, not measured):** by arithmetic, 191 registers x 256 threads and 41.6 KB of shared memory per block both point to one resident block (8 warps) per SM, which is little to hide memory latency; Nsight Compute would confirm the achieved occupancy.
 - **No overlap of loads and compute:** each tile is loaded, then a barrier, scored, a second barrier, multiplied, so memory latency is exposed (no double buffering, no `cp.async`; Turing has no `cp.async` hardware path anyway).
 - **Two barriers per tile and a shuffle reduction per row per tile** (4 rows x 4 steps), plus 8 `expf` calls per thread per tile.
 - **Probabilities go through shared memory** (written by the score owner, read by the output owner), including a 2-way bank conflict on the `p_s` writes.
@@ -795,8 +795,25 @@ and at the end `out = O / l`.
 - **Diagonal tiles are half masked**, and blocks near the end of a sequence do far more work than blocks near the start.
 - **No tensor cores** (the T4 has them for fp16, not fp32) and everything in float32, so the CUDA cores' FP32 rate is the ceiling. For scale only: the causal attention work at B = 4, H = 12, T = 1024 is about 6.44 GFLOP, so the measured v1 (10.31 ms) ran at about 0.63 TFLOP/s and PyTorch's CUTLASS kernel (2.54 ms) at about 2.5 TFLOP/s; the T4's nominal FP32 peak is about 8 TFLOP/s (spec sheet figure, not measured here).
 
-**Status.** `tests/test_attention_v2_kernel.py` (26 tests) is written: all v1 shapes plus T = 1, 7, 31, 32, 63, 65, 1000, 1500; T = 2048 and 4096 against SDPA; v2 vs v1 up to T = 1200; the causal check inside a block and tile; two online-softmax rescale cases (a later tile with scores near 100, and the reverse) against a float64 reference; the large-score stability test; error cases. Tolerance 1e-4 (reasons in the test file's docstring). **None of it has run on a GPU yet.**
+**Results on a Tesla T4** (Kaggle, torch 2.11.0+cu130, nvcc 13.0; B = 4, H = 12, Dh = 64, float32, causal; `bench/results/attention_bench_t4_v0_v1_v2.csv`). `tests/test_attention_v2_kernel.py`: **26 passed** at tolerance 1e-4 (including T = 2048 and 4096 against SDPA, v2 vs v1 up to T = 1200, and both forced-rescale cases). Median ms per call:
 
+| T | v0 | v1 | **v2** | unfused PyTorch | SDPA (CUTLASS mem-efficient) | v1 / v2 | unfused / v2 | v2 / SDPA |
+|---|---|---|---|---|---|---|---|---|
+| 128 | 2.50 (unreliable) | 0.1585 | 0.0875 | 0.2001 | 0.0768 | 1.8x | 2.3x | 1.14x slower |
+| 256 | 3.537 | 0.5668 | 0.2456 | 0.675 | 0.2187 | 2.3x | 2.7x | 1.12x slower |
+| 512 | 13.89 | 2.213 | 0.7686 | 2.601 | 0.675 | 2.9x | 3.4x | 1.14x slower |
+| 1024 | 55.09 | 9.893 | 2.740 | 10.50 | 2.384 | 3.6x | 3.8x | 1.15x slower |
+| 2048 | 219.4 | n/a (T limit) | 10.42 | 41.36 | 9.156 | n/a | 4.0x | 1.14x slower |
+| 4096 | 948.7 | n/a (T limit) | 42.82 | 180.0 | 37.06 | n/a | 4.2x | 1.16x slower |
+
+- **v2 vs v1:** v2 is 1.8x, 2.3x, 2.9x and 3.6x faster at T = 128, 256, 512, 1024. v1 cannot run above T = 1200; v2 runs at every T tested.
+- **v2 vs v0:** about 20x to 22x faster at T = 1024 to 4096 (55.1 to 2.74 ms, 219 to 10.4 ms, 949 to 42.8 ms).
+- **v2 vs our unfused PyTorch attention:** 2.3x to 4.2x faster (T = 1024: 10.50 vs 2.74 ms; T = 4096: 180.0 vs 42.8 ms).
+- **v2 vs PyTorch''s CUTLASS memory-efficient SDPA: 1.12x to 1.16x SLOWER at every T** (T = 1024: 2.74 vs 2.38 ms; T = 4096: 42.8 vs 37.1 ms). The ratio is flat across T, which suggests a constant-factor gap rather than a scaling problem, **but the cause is not measured.** This SDPA is `fmha_cutlassF_f32_aligned_64x64_rf_sm75`, a float32 kernel on CUDA cores, the same arithmetic class as v2; it is not FlashAttention (unavailable on sm75). No fp16 or tensor-core path was tested, so nothing here says how v2 compares with those.
+- **Scaling:** v2 time grows about 3.8x (1024 to 2048) and 4.1x (2048 to 4096) per doubling of T, consistent with quadratic work.
+- **Memory (peak extra):** T = 4096: v2 48 MB vs 6,208 MB for the unfused version (129x less); T = 2048: 24 MB vs 1,564 MB (65x less). The 48 MB is the output tensor only.
+- **Not reliable:** v0 at T = 128 (median 2.50 ms, min 1.00 ms). v1 at T = 256 and 512 has medians 17% and 9% above their minima, so those rows are approximate.
+- **Why v2 got faster than v1 is not isolated.** Candidates (hypotheses): register blocking (higher FMA per shared-memory load), no passes over stored score rows, bigger tiles, heaviest-blocks-first order. I did not run an ablation.
 **Questions you should be able to answer.**
 1. In the worked example, why is `alpha = exp(m_old - m_new)` applied to both `l` and `O`, and what would the output be if you applied it to only one?
 2. Why does v2 have no maximum T from shared memory while v1 does? What is the largest per-block buffer that still depends on the sequence?
