@@ -136,3 +136,12 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 19.
 
 **Next goal:** run the runner on Kaggle; record attention v2 results (and `ptxas` numbers) honestly against v1, unfused PyTorch and the CUTLASS SDPA. Do not start step 9 (wiring into the model) until the results are in.
+## Session 10 (2026-12-06)
+**Done**
+- Attention v2 built on the first Kaggle attempt and passed all 26 tests (94 kernel tests in total: attention v0 13, v1 21, v2 26; LayerNorm v0 15, v1 20). `ptxas`: **191 registers per thread, 0 bytes spill, 41,600 bytes shared memory** (my 60 to 80 register estimate was far off).
+- Saved `layernorm_bench_t4_v0_v1_rerun2.csv`, `attention_bench_t4_v0_v1_v2.csv` and its `.meta.json` (backend probe identical for all T).
+- Attention on the T4 (B=4, H=12, Dh=64, fp32), measured: v2 is 1.8x, 2.3x, 2.9x, 3.6x faster than v1 at T = 128, 256, 512, 1024; about 20x to 22x faster than v0 at T = 1024 to 4096; 2.3x to 4.2x faster than our unfused PyTorch (T = 1024: 2.74 vs 10.50 ms; T = 4096: 42.8 vs 180.0 ms); but **1.12x to 1.16x SLOWER than PyTorch's CUTLASS memory-efficient SDPA at every T** (T = 1024: 2.74 vs 2.38 ms; T = 4096: 42.8 vs 37.1 ms). The flat ratio suggests a constant-factor gap, cause NOT measured. Time grows 3.8x to 4.1x per doubling of T (quadratic). Memory at T = 4096: 48 MB vs 6,208 MB unfused (129x less); v1 cannot run above T = 1200.
+- The SDPA baseline is a float32 CUDA-core kernel (not FlashAttention); no fp16 or tensor-core path was tested.
+- Hypothesis (not measured): 191 registers x 256 threads and 41.6 KB shared memory per block probably allow one resident block per SM, i.e. low occupancy. Nsight Compute would confirm.
+- LayerNorm, fourth run: v1 was 1.17x and 1.19x slower than `F.layer_norm` at 8192 and 32768 rows, 1.13x faster than v0. Across four runs the v1-vs-`F.layer_norm` gap ranged 1.09x to 1.19x ("about 9 to 19% slower"); `F.layer_norm` itself varied about 14% between runs at 32768 rows (0.932, 0.962, 0.904, 0.841 ms), so precise gaps are not quoted.
+- Attention v0 at T = 128 was unstable again (median 2.50 ms, min 1.00 ms): that row stays unreliable.
