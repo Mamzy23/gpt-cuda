@@ -1,115 +1,227 @@
-"""One-shot Kaggle runner: clone the repo, install the non-torch requirements, build
-the CUDA extension, run the tests, run the benchmark.
+"""One-shot Kaggle runner: update the repo, build the CUDA extensions, run EVERY kernel
+test file, run EVERY registered benchmark, print every CSV it wrote.
 
-In a Kaggle notebook (GPU enabled), one cell:
+In a Kaggle notebook (GPU enabled, Internet on), one cell. First time:
 
     !git clone https://github.com/Mamzy23/gpt-cuda.git /kaggle/working/gpt-cuda
     !python /kaggle/working/gpt-cuda/kaggle/run_tests.py
 
-Re-running: the script pulls the latest commit instead of cloning again.
-Kaggle already ships a CUDA build of torch, so torch is NOT installed from requirements.txt
-(that would replace it with the CPU wheel). numpy is skipped too (Kaggle's own is used).
+Later runs: the same second line. The runner pulls the latest commit and, if the pull
+changed anything, RESTARTS ITSELF so that the new version of this very script is the one
+that runs (Python has already loaded the old file into memory by then; before this
+restart existed, an old runner would finish its old list of steps and exit normally
+without ever running tests added later).
+
+OUTPUT FORMAT. Every step prints "===== START: <step> =====" and "===== END: <step>:
+PASSED|FAILED =====". The first failing step stops the run. The LAST line printed is always
+exactly one of:   ALL STEPS PASSED     or     FAILED: <step>
+The process exit code is 0 only for ALL STEPS PASSED. If you do not see one of those two
+lines, the run was cut off (e.g. the notebook output was truncated or the kernel died).
+
+Results (CSVs, meta files, junit XML) are written OUTSIDE the repository, to
+RESULTS_DIR (default: <repo>/../gpt-cuda-results), so that a later `git pull` can never
+collide with a generated file of the same name that has since been committed.
+
+Kaggle already ships a CUDA build of torch and a numpy, so neither is installed from
+requirements.txt (that would replace the CUDA torch with the CPU wheel).
 """
 
+import contextlib
 import os
 import subprocess
 import sys
+import time
+import traceback
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_URL = "https://github.com/Mamzy23/gpt-cuda.git"
 REPO_DIR = Path(os.environ.get("REPO_DIR", "/kaggle/working/gpt-cuda"))
+REEXEC_FLAG = "GPT_CUDA_RUNNER_RESTARTED"
 
 # Every file matching this is run. Name new kernel test files tests/test_<name>_kernel.py.
 KERNEL_TEST_GLOB = "test_*_kernel.py"
-# bench script -> CSV it writes (in bench/results/). Every bench/bench_*.py must be listed.
+# bench script -> CSV it writes (into RESULTS_DIR). Every bench/bench_*.py must be listed.
 BENCHES = {
     "bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv",
-    "bench_attention.py": "attention_bench_t4_v0.csv",
+    "bench_attention.py": "attention_bench_t4_v0_v1.csv",
 }
 
 
+# --------------------------------------------------------------------------- step framework
+
+
+class StepFailed(Exception):
+    def __init__(self, step: str, why: str = "") -> None:
+        super().__init__(f"{step}: {why}")
+        self.step, self.why = step, why
+
+
+@contextlib.contextmanager
+def step(name: str):
+    """Print START/END lines around a block; any failure becomes StepFailed(name)."""
+    print(f"\n===== START: {name} =====", flush=True)
+    t0 = time.time()
+    try:
+        yield
+    except StepFailed as e:
+        print(f"{e.why}\n===== END: {name}: FAILED ({time.time() - t0:.0f}s) =====", flush=True)
+        raise StepFailed(name, e.why) from None
+    except subprocess.CalledProcessError as e:
+        print(f"command exited with code {e.returncode}\n===== END: {name}: FAILED ({time.time() - t0:.0f}s) =====",
+              flush=True)
+        raise StepFailed(name, f"exit code {e.returncode}") from e
+    except Exception as e:  # noqa: BLE001 - report any bug in the runner itself as a failed step
+        traceback.print_exc()
+        print(f"===== END: {name}: FAILED ({time.time() - t0:.0f}s) =====", flush=True)
+        raise StepFailed(name, repr(e)) from e
+    print(f"===== END: {name}: PASSED ({time.time() - t0:.0f}s) =====", flush=True)
+
+
 def run(cmd, **kw):
-    print("\n$", " ".join(map(str, cmd)), flush=True)
+    print("$", " ".join(map(str, cmd)), flush=True)
     return subprocess.run(cmd, check=True, **kw)
 
 
-def main() -> None:
-    # 1. Get the code (when started from inside the repo, REPO_DIR is its parent).
-    here_repo = Path(__file__).resolve().parents[1]
-    repo = here_repo if (here_repo / "kernels").is_dir() else REPO_DIR
-    if not repo.exists():
-        run(["git", "clone", REPO_URL, str(repo)])
-    elif (repo / ".git").exists():
-        run(["git", "-C", str(repo), "pull", "--ff-only"])
+def git_head(repo: Path) -> str:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
 
-    # 2. Environment report: the first thing to look at if the build fails.
-    import torch
 
-    print(f"\ntorch {torch.__version__}, torch.version.cuda {torch.version.cuda}, "
-          f"cuda available: {torch.cuda.is_available()}")
-    if not torch.cuda.is_available():
-        sys.exit("No GPU: enable one in the notebook's Settings > Accelerator, then re-run.")
-    for i in range(torch.cuda.device_count()):
-        print(f"  GPU {i}: {torch.cuda.get_device_name(i)}, capability {torch.cuda.get_device_capability(i)}")
-    subprocess.run(["nvcc", "--version"])
+def restart_runner() -> None:
+    """Replace this process by a fresh run of the (just updated) script file."""
+    print("Code changed by the pull: restarting the runner so the new version runs.", flush=True)
+    os.execve(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+              {**os.environ, REEXEC_FLAG: "1"})
 
-    # 3. Install requirements except torch and numpy. Kaggle ships both: torch must stay the
-    # CUDA build, and our numpy pin conflicts with Kaggle's preinstalled packages.
-    # ninja is the build tool cpp_extension uses.
-    skip = ("torch", "numpy")
-    reqs = [ln.strip() for ln in (repo / "requirements.txt").read_text().splitlines()
-            if ln.strip() and not ln.startswith("#") and not ln.lower().startswith(skip)]
-    run([sys.executable, "-m", "pip", "install", "-q", "ninja", *reqs])
 
-    # 4. Build for the T4 only and use one GPU, so timings are not mixed between the two.
-    env = {**os.environ, "TORCH_CUDA_ARCH_LIST": "7.5", "CUDA_VISIBLE_DEVICES": "0",
-           "PYTHONPATH": str(repo)}
-    run([sys.executable, "kernels/build.py"], cwd=repo, env=env)  # compile + smoke check
+def update_code(repo: Path, restart=restart_runner) -> None:
+    """git pull; if HEAD moved and we have not restarted yet, restart (never returns)."""
+    # Generated results from OLD runs may sit in bench/results (untracked, or tracked but
+    # modified) and would make the pull refuse. On Kaggle the clone is scratch space, so drop
+    # exactly those and nothing else. Never do this in a real working copy (opt-in elsewhere).
+    if repo.resolve().as_posix().startswith("/kaggle/") or os.environ.get("RUNNER_SCRATCH_CLONE") == "1":
+        subprocess.run(["git", "-C", str(repo), "checkout", "--", "bench/results"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "clean", "-fdq", "--", "bench/results"], capture_output=True)
+    before = git_head(repo)
+    run(["git", "-C", str(repo), "pull", "--ff-only"])
+    after = git_head(repo)
+    print(f"repo at {after[:10]} (was {before[:10]})", flush=True)
+    if before != after and os.environ.get(REEXEC_FLAG) != "1":
+        restart()
 
-    # 5. Tests: EVERY kernel test file found on disk, so a new kernel cannot be forgotten.
-    test_files = sorted(p.relative_to(repo).as_posix() for p in (repo / "tests").glob(KERNEL_TEST_GLOB))
-    if not test_files:
-        sys.exit(f"FAIL: no files match tests/{KERNEL_TEST_GLOB}")
-    print("\nKernel test files:", *test_files, sep="\n  ")
-    junit = repo / "kernel_tests.xml"
-    run([sys.executable, "-m", "pytest", *test_files, "-v", f"--junitxml={junit}"], cwd=repo, env=env)
-    check_every_file_ran(junit, test_files)  # pytest exit code 0 is not enough: skips also exit 0
 
-    # 6. Benchmarks: every bench/bench_*.py must be registered in BENCHES (and so run).
+# --------------------------------------------------------------------------- checks
+
+
+def check_test_file_ran(junit: Path, test_file: str) -> None:
+    """pytest's exit code 0 is not enough: skipped tests also exit 0. Require >= 1 passed
+    test in this file and no skipped tests."""
+    passed = skipped = 0
+    for case in ET.parse(junit).getroot().iter("testcase"):
+        if case.find("skipped") is not None:
+            skipped += 1
+        elif case.find("failure") is None and case.find("error") is None:
+            passed += 1
+    print(f"{test_file}: {passed} passed, {skipped} skipped", flush=True)
+    if passed == 0 or skipped:
+        raise StepFailed("check", f"{test_file}: {passed} passed, {skipped} skipped (need >= 1 passed, 0 skipped)")
+
+
+def check_registry(repo: Path) -> list:
     found = sorted(p.name for p in (repo / "bench").glob("bench_*.py"))
     if found != sorted(BENCHES):
-        sys.exit(f"FAIL: bench scripts on disk {found} != registered in run_tests.py {sorted(BENCHES)}")
+        raise StepFailed("check", f"bench scripts on disk {found} != registered in run_tests.py {sorted(BENCHES)}")
+    tests = sorted(p.name for p in (repo / "tests").glob(KERNEL_TEST_GLOB))
+    if not tests:
+        raise StepFailed("check", f"no files match tests/{KERNEL_TEST_GLOB}")
+    print("kernel test files:", *tests, sep="\n  ")
+    print("benchmarks:", *sorted(BENCHES), sep="\n  ", flush=True)
+    return tests
+
+
+# --------------------------------------------------------------------------- main
+
+
+def run_all(repo: Path, results: Path, written: list) -> None:
+    results.mkdir(parents=True, exist_ok=True)
+
+    with step("update code"):
+        update_code(repo)
+
+    with step("check test and benchmark registry"):
+        tests = check_registry(repo)
+
+    with step("environment (GPU, versions)"):
+        import torch
+
+        print(f"torch {torch.__version__}, torch.version.cuda {torch.version.cuda}, "
+              f"cuda available: {torch.cuda.is_available()}")
+        if not torch.cuda.is_available():
+            raise StepFailed("env", "No GPU: enable one in the notebook's Settings > Accelerator, then re-run.")
+        for i in range(torch.cuda.device_count()):
+            print(f"  GPU {i}: {torch.cuda.get_device_name(i)}, capability {torch.cuda.get_device_capability(i)}")
+        subprocess.run(["nvcc", "--version"])
+
+    with step("install requirements (not torch, not numpy)"):
+        skip = ("torch", "numpy")
+        reqs = [ln.strip() for ln in (repo / "requirements.txt").read_text().splitlines()
+                if ln.strip() and not ln.startswith("#") and not ln.lower().startswith(skip)]
+        run([sys.executable, "-m", "pip", "install", "-q", "ninja", *reqs])
+
+    # Build for the T4 only and use one GPU, so timings are not mixed between the two.
+    env = {**os.environ, "TORCH_CUDA_ARCH_LIST": "7.5", "CUDA_VISIBLE_DEVICES": "0", "PYTHONPATH": str(repo)}
+
+    with step("build all kernels + smoke check (kernels/build.py)"):
+        run([sys.executable, "kernels/build.py"], cwd=repo, env=env)
+
+    for name in tests:  # EVERY kernel test file found on disk, one step each
+        with step(f"tests/{name}"):
+            junit = results / f"{name}.junit.xml"
+            run([sys.executable, "-m", "pytest", f"tests/{name}", "-v", f"--junitxml={junit}"], cwd=repo, env=env)
+            check_test_file_ran(junit, f"tests/{name}")
+
     for script, csv_name in BENCHES.items():
-        out_csv = repo / "bench/results" / csv_name
-        run([sys.executable, f"bench/{script}", "--out", str(out_csv)], cwd=repo, env=env)
-        print("\nResults CSV:", out_csv)
-        print(out_csv.read_text())
-        meta = out_csv.with_suffix(".meta.json")  # attention bench: which SDPA backend ran
-        if meta.exists():
-            print("Meta file:", meta)
-            print(meta.read_text())
-    print("\nALL KERNEL TESTS PASSED AND ALL BENCHMARKS RAN.")
+        with step(f"benchmark bench/{script}"):
+            out_csv = results / csv_name
+            run([sys.executable, f"bench/{script}", "--out", str(out_csv)], cwd=repo, env=env)
+            if not out_csv.exists():
+                raise StepFailed("check", f"{out_csv} was not written")
+            written.append(out_csv)
+            meta = out_csv.with_suffix(".meta.json")  # attention bench: which SDPA backend ran
+            if meta.exists():
+                written.append(meta)
 
 
-def check_every_file_ran(junit: Path, test_files: list) -> None:
-    """Fail loudly if any kernel test file ran no tests, or if any test was skipped."""
-    import xml.etree.ElementTree as ET
+def print_written(written: list) -> None:
+    print("\n===== OUTPUT FILES (copy these into bench/results/) =====", flush=True)
+    for p in written:
+        try:
+            print(f"\n--- {p} ---\n{p.read_text()}", flush=True)
+        except Exception as e:  # noqa: BLE001 - never let printing hide the final status line
+            print(f"(could not print {p}: {e!r})", flush=True)
 
-    passed = {f: 0 for f in test_files}
-    skipped = []
-    for case in ET.parse(junit).getroot().iter("testcase"):
-        # classname looks like "tests.test_layernorm_kernel"
-        file = case.get("classname", "").split(".")[1] + ".py" if "." in case.get("classname", "") else ""
-        file = f"tests/{file}"
-        if case.find("skipped") is not None:
-            skipped.append(f"{file}::{case.get('name')}")
-        elif case.find("failure") is None and case.find("error") is None and file in passed:
-            passed[file] += 1
-    for f, n in passed.items():
-        print(f"  {f}: {n} passed")
-    missing = [f for f, n in passed.items() if n == 0]
-    if missing or skipped:
-        sys.exit(f"FAIL: files with no passing tests: {missing}; skipped tests: {skipped[:5]}")
+
+def main() -> None:
+    here_repo = Path(__file__).resolve().parents[1]
+    if not (here_repo / "kernels").is_dir():  # script copied elsewhere: use the default clone location
+        here_repo = REPO_DIR
+    if not here_repo.exists():
+        run(["git", "clone", REPO_URL, str(here_repo)])
+    results = Path(os.environ.get("RESULTS_DIR", str(here_repo.parent / "gpt-cuda-results")))
+
+    written, failed = [], None
+    try:
+        run_all(here_repo, results, written)
+    except StepFailed as e:
+        failed = e.step
+    except BaseException as e:  # noqa: BLE001 - includes KeyboardInterrupt: still print a final status
+        traceback.print_exc()
+        failed = f"runner crashed ({e!r})"
+    print_written(written)
+    # The last line, always:
+    print("ALL STEPS PASSED" if failed is None else f"FAILED: {failed}", flush=True)
+    sys.exit(0 if failed is None else 1)
 
 
 if __name__ == "__main__":
