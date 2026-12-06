@@ -856,3 +856,32 @@ and at the end `out = O / l`.
 3. Why must a converted model be run under `torch.no_grad()` on the GPU, and why is the CPU path allowed to keep autograd?
 
 **Break it on purpose.** (a) In `CudaMultiHeadAttention.forward`, remove `.contiguous()` after `_split_heads`: the extension rejects non-contiguous tensors with a clear error. (b) Make `_kernel_applies` always return `False` in `CudaLayerNorm`: every test still passes (the fallback is exact) but `test_the_kernels_really_run_on_cuda_inputs` fails, which is the point of that test: a silent fallback would make the benchmark measure nothing. (c) Call a converted model on the GPU without `torch.no_grad()`: the forward-only error appears immediately.
+## 21. Step 9 results on the T4 and cross-checks (open questions included)
+
+All numbers are from `bench/results/model_bench_t4.csv`, `profile_gpu_t4.csv` (+ `.meta.json`) and the rerun CSVs of the kernel benchmarks, one Kaggle session on a Tesla T4 (torch 2.11.0+cu130, fp32). I recomputed every ratio below from the CSVs.
+
+**Correctness.** The largest absolute logit difference against the baseline is 3.05e-4 over all configurations (test tolerance 1e-3). Greedy generation produced identical tokens in both runs (prompt 4 and prompt 512, random weights). 134 GPU kernel tests passed (13 + 21 + 26 + 15 + 20 + 39).
+
+**End-to-end forward pass, B = 4, T = 1024** (median): baseline 448.6 ms, LayerNorm-only 437.3 ms (1.026x), attention-only 358.7 ms (1.251x), both 350.9 ms (**1.278x**). The prior estimate (entry 20) was 1.24x to 1.35x with an Amdahl bound of 1.35x to 1.54x. The measurement fell **inside the range but below the profile-based prediction of 1.357x** (upper bound from that profile 1.551x). At other shapes the gain with both kernels is smaller: 1.035x at B = 4, T = 128; 1.155x at B = 4, T = 512; 1.093x, 1.128x and 1.249x at B = 1, T = 128, 512, 1024. Peak extra memory is the same for all four configurations (798 MB at B = 4, T = 1024) because the baseline's score matrices are freed layer by layer, so the full-model peak is dominated by the logits and activations; this benchmark does not show a memory benefit.
+
+**Cross-check against the microbenchmarks.**
+- Attention: 12 layers x (unfused 10.49 ms - v2 2.73 ms) = 93.1 ms expected saving; measured (baseline - attention_only) 89.9 ms, 3.4% less.
+- LayerNorm: 25 x (unfused - v1) at 4096 rows, linearly interpolated between the 1024-row (0.1015 ms) and 8192-row (0.8262 ms) differences = 0.412 ms each, 10.3 ms expected; measured 11.3 ms, 9.3% more. (An earlier estimate of about 14 ms in conversation came from my entry-20 prior, 25 x 0.55 ms; the interpolation on the actual benchmark rows gives 10.3 ms.) The interpolation is rough, and the 1024-row benchmark rows are noisy.
+- Sum of the two measured savings 101.1 ms vs measured saving with both kernels 97.6 ms; they are close, not identical, which is expected from noise and from the shared `.contiguous()` copies.
+
+**Where we lose (computed).** Attention v2 vs the default `F.scaled_dot_product_attention` (PyTorch's CUTLASS memory-efficient fp32 kernel; FlashAttention is not available on sm75, so it is NOT the baseline): 2.733 vs 2.384 ms at T = 1024 (1.146x slower) and 42.70 vs 36.95 ms at T = 4096 (1.156x slower); 1.12x to 1.16x slower at every T from 128 to 4096. LayerNorm v1 reaches 202.9 GB/s vs 238.9 GB/s for `F.layer_norm` at 32768 rows (15.1% lower bandwidth, 1.178x the time) and 199.8 vs 234.6 at 8192 rows (14.8% lower, 1.174x the time). The causes are not measured.
+
+**Noisy rows (keep the caveats).** LayerNorm at 1024 rows (`F.layer_norm` measured 0.041, 0.048, 0.033, 0.040, 0.047, 0.036 ms across runs) and attention v0 at T = 128 (median 2.07 ms, min 1.51 ms, max 2.50 ms in this run) are unreliable.
+
+**Open questions (nothing here is resolved).**
+1. **The GPU profile does not reconcile with wall time.** `profile_gpu_t4.meta.json` reports 516.5 ms attributed and 928.9 ms of "all kernel" time per forward, both larger than the measured 448.6 ms baseline wall time, and its top-kernels list contains `scope:attention`, `scope:feed_forward`, `scope:output_head`, `scope:gelu`, `scope:layernorm` entries, which look like profiler ranges (our named scopes) counted as kernels. So the shares (LayerNorm 3.4%, attention core 32.1%) are approximate, and the 1.357x Amdahl prediction and 1.551x bound inherit that error. I do not know the cause. Cheap fixes to try later, NOT done in this commit: exclude events whose name starts with `scope:` and any non-kernel ranges (`record_function`) from the kernel totals, and print the attributed total next to the measured wall time inside `profile_gpu.py`, failing if it exceeds wall time by more than a few percent.
+2. **Generation speedup of 1.46x at prompt 4 vs 1.09x for a single forward at B = 1, T = 128.** UNTESTED HYPOTHESIS: at tiny T the run is dominated by CPU kernel-launch overhead, and our fused kernels replace many small PyTorch ops by a few launches. Possible tests (not run): count CUDA kernel launches per forward for baseline vs both, or compare with CUDA graphs. Also, `generate()` has no KV cache and re-runs the whole window every step, so this is NOT a realistic inference-speedup claim. At prompt 512 the generation gain is 1.14x.
+3. Why v2 is 12 to 16% slower than the CUTLASS kernel, and why v1 LayerNorm is about 9 to 19% slower than `F.layer_norm`: unmeasured. Occupancy of v2 (191 registers) is a hypothesis; Nsight Compute has not been run.
+4. Whether results transfer to other GPUs: unknown; only a T4 was tested.
+
+**Questions you should be able to answer.**
+1. The kernels' isolated speedups are 3.8x (attention) and 4.2x (LayerNorm), yet the model only got 1.28x. Show the arithmetic with the profile shares.
+2. Why is the profile shares' reliability limited by the fact that attributed time exceeds wall time?
+3. Why is the 1.46x generation gain not evidence that the kernels make real inference 1.46x faster?
+
+**Break it on purpose.** In `profile_gpu.py`, skip events named `scope:*` and compare the attributed total against 448.6 ms: if the total drops below wall time, double counting of ranges was (part of) the problem.

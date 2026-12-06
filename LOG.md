@@ -154,3 +154,11 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 20.
 
 **Next goal:** run the runner on Kaggle; record the GPU profile, the Amdahl bound and the measured end-to-end speedups honestly (including if the gain is small). README comes after that.
+## Session 11 (2026-12-06): step 9 measured on a Tesla T4
+- Kaggle run of commit 2a08b0e: ALL STEPS PASSED, 134 GPU kernel tests (13 + 21 + 26 + 15 + 20 + 39). Results saved: `layernorm_bench_t4_v0_v1_rerun3.csv`, `attention_bench_t4_v0_v1_v2_rerun.csv`, `model_bench_t4.csv`, `profile_gpu_t4.csv` and `.meta.json`. The attention rerun has no meta.json: the SDPA backend report was identical at every T to `attention_bench_t4_v0_v1_v2.meta.json` (FLASH_ATTENTION and CUDNN_ATTENTION unavailable, EFFICIENT_ATTENTION ok, default kernel `fmha_cutlassF_f32_aligned_64x64_rf_sm75`).
+- End to end at B = 4, T = 1024: 448.6 ms baseline, 350.9 ms with both kernels = 1.278x (LayerNorm-only 1.026x, attention-only 1.251x). Inside the prior 1.24x to 1.35x range, below the profile-based 1.357x. Max logit difference 3.05e-4; greedy tokens identical.
+- Cross-checks: attention saving 89.9 ms vs 93.1 ms expected from microbenchmarks (-3.4%); LayerNorm saving 11.3 ms vs 10.3 ms expected (+9.3%, rough interpolation). A figure of about 14 ms in an earlier note did not check out; it was the entry-20 prior.
+- Where we lose: v2 is 1.12x to 1.16x slower than the CUTLASS SDPA at every T; LayerNorm v1 about 15% below `F.layer_norm` in bandwidth at 8192 and 32768 rows. Causes unmeasured.
+- **Open (unresolved):** the GPU profile attributes 516.5 ms (all-kernel 928.9 ms) per forward against 448.6 ms wall time, and counts `scope:` ranges as kernels, so profile shares and the Amdahl numbers are approximate. The generation gain (1.46x, prompt 4, no KV cache) vs 1.09x for one forward is an untested launch-overhead hypothesis. See LEARN entry 21.
+
+**Next goal:** after the README, fix the profile attribution in `bench/profile_gpu.py` (exclude `scope:` ranges, compare with wall time) and re-run it on Kaggle.
