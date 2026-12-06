@@ -728,3 +728,78 @@ The K tile has a row stride of **65 floats, not 64**. Lane `c` reads K row `c` a
 3. Why is the maximum T 1200 here but 8192 in v0? What would change that limit?
 
 **Break it on purpose.** (a) Set `K_STRIDE` to `HEAD_DIM` (64): results stay correct, but every K-tile read becomes a 32-way bank conflict, so phase 1 should get slower (measure it on Kaggle; this is a prediction, not a result). (b) Remove the `__syncthreads()` between loading a tile and using it: warps compute on a half-loaded tile, so the output is wrong, but only sometimes. (c) Remove the `j <= limit` check in phase 1: causality breaks and `test_causal_future_keys_and_values_do_not_matter` fails.
+
+## 19. CUDA attention v2: online softmax and register blocking (`kernels/attention_v2.cu`)
+
+**What it does.** Same function as v0 and v1 (entries 17, 18): causal attention core for float32 `(B, H, T, 64)` tensors, forward only, `attention_v2(q, k, v)`. The new things: (1) the softmax is computed **online**, so no score row is ever stored for the whole sequence and the `T <= 1200` limit of v1 disappears; (2) each thread computes a small **patch** of results in registers instead of one number. **It is not compiled or run on a GPU yet: no timings, no speed claim.** The algorithm and index arithmetic were checked with a literal CPU transliteration of the kernel (max error against float64 about 4e-7, including the rescale cases), which can not find CUDA syntax errors or races.
+
+**Online softmax, derived step by step.** For one query row with scores `s_j`, the exact softmax output is `sum_j exp(s_j - m) v_j / sum_j exp(s_j - m)` with `m = max_j s_j`. We do not know `m` until we have seen every key, but we want to process keys tile by tile. So keep three running quantities for the keys seen so far: `m` (max), `l` (sum of `exp(s - m)`), `O` (sum of `exp(s - m) * v`). When a new tile arrives with tile max `m_t`:
+
+```
+m_new = max(m_old, m_t)
+alpha = exp(m_old - m_new)                  # <= 1; rescales the OLD sums to the new max
+p_j   = exp(s_j - m_new)                    # for the new tile's keys
+l     = alpha * l + sum_j p_j
+O     = alpha * O + sum_j p_j * v_j
+```
+and at the end `out = O / l`.
+
+**Why the rescaling is exact (induction).** Claim: after each tile, `l = sum exp(s_j - m)` and `O = sum exp(s_j - m) v_j`, where `m` is the max over all keys seen so far and the sums run over those keys. True after the first tile by definition. If true before a tile, then for an old key `exp(s_j - m_new) = exp(s_j - m_old) * exp(m_old - m_new) = exp(s_j - m_old) * alpha`, so multiplying the old `l` and `O` by `alpha` re-expresses them relative to `m_new`; the new keys are added directly relative to `m_new`. So the claim holds after the tile. After the last tile `m` is the true row max and `l`, `O` are the exact numerators and denominators. (The only differences from the three-pass softmax are floating-point rounding.)
+
+**Worked example** (one query row, 4 keys, 2 tiles of 2; scalar values for readability). Scores `[0, 1 | 3, 2]`, values `[10, 20 | 30, 40]`.
+- Exact answer: `m = 3`, weights `exp(s - 3) = [0.049787, 0.135335, 1, 0.367879]`, `l = 1.553002`, numerator `= 0.049787*10 + 0.135335*20 + 1*30 + 0.367879*40 = 47.91975`, output `47.91975 / 1.553002 = 30.85621`.
+- Online, tile 1 (`s = [0, 1]`): `m = 1`, `p = [e^-1, 1] = [0.367879, 1]`, `l = 1.367879`, `O = 0.367879*10 + 1*20 = 23.67879`.
+- Online, tile 2 (`s = [3, 2]`): `m_new = max(1, 3) = 3`, `alpha = exp(1 - 3) = 0.135335`, `p = [1, e^-1] = [1, 0.367879]`. `l = 0.135335*1.367879 + (1 + 0.367879) = 0.185122 + 1.367879 = 1.553002`. `O = 0.135335*23.67879 + 1*30 + 0.367879*40 = 3.20458 + 30 + 14.71516 = 47.91975`.
+- Output `47.91975 / 1.553002 = 30.85621`: identical to the exact answer, and it never needed to know the final max in advance. The old contribution was shrunk by `alpha` exactly when the max grew.
+
+**Edge cases in the code.** A row that has seen nothing has `m = -inf`, `l = O = 0`; computing `exp(-inf - -inf)` would give NaN, so in that case `alpha` is set to 0 (any value works, since `l` and `O` are 0). A masked score is `-inf` and its probability is set to exactly 0 without evaluating `exp`. A row with no unmasked key in a tile keeps its `m` and gets `alpha = 1`. Rows beyond `T` (padding in the last block) just keep `m = -inf` and are never written.
+
+**Thread and register layout.** 256 threads as 16 x 16 (`ty`, `tx`), block = **64 query rows**, tile = **32 keys**.
+- **Scores** (64 x 32 per tile): thread `(ty, tx)` computes a **4 x 2 patch**: rows `ty*4 .. ty*4+3`, keys `tx*2, tx*2+1`. 8 accumulators.
+- **Output** (64 x 64): thread `(ty, tx)` owns a **4 x 4 patch**: rows `ty*4 .. +3`, dims `tx*4 .. +3`, read from V as one `float4`. 16 accumulators that persist across all tiles.
+- **Register blocking = arithmetic intensity.** One step of the dot product loads 4 q values and 2 k values (6 shared-memory loads) for 8 FMAs: 1.33 FMA per load. v1 did 1 FMA per 2 loads (0.5). The P x V step loads 4 probabilities and one `float4` (5 load instructions) for 16 FMAs.
+- **Row statistics.** The 16 threads with the same `ty` hold different columns of the same 4 rows, and a half-warp is exactly 16 consecutive lanes, so the tile row max is a 4-step `__shfl_xor_sync` reduction (offsets 8, 4, 2, 1) within a half-warp; all 16 lanes get the answer and keep an identical `m`. The row sum `l` is not reduced per tile: each thread keeps a partial sum over its own columns, rescaled by the same `alpha`, and the 16 partial sums are added once at the end.
+- **Registers (estimate, not measured):** 8 scores + 16 output + 4 `m` + 4 `l` + 4 `alpha` + temporaries and addresses, about 60 to 80 per thread. The Kaggle build prints the real number and any spills (`ptxas -v`); I will not quote one before I see it.
+
+**Shared-memory layout** (static, fixed size, independent of T):
+
+| Buffer | Floats | Bytes | Why this shape |
+|---|---|---|---|
+| `q_s` 64 x 65 | 4,160 | 16,640 | row stride 65: the two row groups of a warp read different banks |
+| `k_s` 32 x 65 | 2,080 | 8,320 | stride 65: lanes read `(2*tx*65 + d) % 32`, all different |
+| `v_s` 32 x 64 | 2,048 | 8,192 | read as `float4` (16 B aligned): conflict-free, half-warp reads 256 contiguous bytes |
+| `p_s` 64 x 33 | 2,112 | 8,448 | probabilities of the current tile; stride 33 |
+| **total** | **10,400** | **41,600** | under the 48 KB static limit |
+
+**Why Br = 64, Bc = 32, 256 threads** (against the T4's 48 KB per block and its register file): `q_s` dominates (16.6 KB), so Br = 128 would need about 66 KB in total and does not fit. Bc = 64 would need about 66 KB too (K, V and P tiles all double). So 64 x 32 is the largest tile pair that fits in 48 KB with these buffers. 16 x 16 threads give each thread a 4 x 2 score patch and 4 x 4 output patch; fewer threads per row group would mean more registers per thread. Bc = 16 would shrink shared memory but double the number of rescalings and barriers per key. **These choices are made on paper; I have not tried other values, and they are untuned.**
+
+**Why v2 has no T limit.** Nothing a block holds depends on T: one 64 x 32 tile of probabilities (`p_s`), a few running scalars per row in registers, and the output accumulators. v1 held `8 * T` scores per block, which hit the 48 KB wall at `T = 1200`. Remaining limits: head size must be exactly 64; float32 only; `B * H <= 65535` (grid y dimension); `T < 2^31 / 64` (int arithmetic); and in practice GPU memory for q, k, v, out and run time, which grows as `T^2`.
+
+**Other details.** Blocks are launched heaviest first (`row_block = gridDim.x - 1 - blockIdx.x`) because late query rows loop over more tiles; this is a guess about scheduling, not a measured improvement. Tiles entirely above the causal diagonal of the block's last row are skipped; inside the diagonal tiles the mask is applied per element.
+
+**Shapes.**
+
+| Tensor | Shape |
+|---|---|
+| `q`, `k`, `v` in | `(B, H, T, 64)`, contiguous |
+| grid | `(ceil(T/64), B*H)` blocks, 256 threads |
+| per block, per tile | scores 64 x 32 (registers), probabilities `p_s` 64 x 33 (shared) |
+| `out` | `(B, H, T, 64)` |
+
+**What could still limit v2's performance** (hypotheses; nothing here is measured):
+- **Occupancy:** 41.6 KB of shared memory per block probably allows only one block (8 warps) per SM; whether registers allow more is unknown until `ptxas` reports.
+- **No overlap of loads and compute:** each tile is loaded, then a barrier, scored, a second barrier, multiplied, so memory latency is exposed (no double buffering, no `cp.async`; Turing has no `cp.async` hardware path anyway).
+- **Two barriers per tile and a shuffle reduction per row per tile** (4 rows x 4 steps), plus 8 `expf` calls per thread per tile.
+- **Probabilities go through shared memory** (written by the score owner, read by the output owner), including a 2-way bank conflict on the `p_s` writes.
+- **Accurate `expf` (not `__expf`)** was chosen to keep 1e-4 accuracy; the fast intrinsic would be quicker.
+- **Diagonal tiles are half masked**, and blocks near the end of a sequence do far more work than blocks near the start.
+- **No tensor cores** (the T4 has them for fp16, not fp32) and everything in float32, so the CUDA cores' FP32 rate is the ceiling. For scale only: the causal attention work at B = 4, H = 12, T = 1024 is about 6.44 GFLOP, so the measured v1 (10.31 ms) ran at about 0.63 TFLOP/s and PyTorch's CUTLASS kernel (2.54 ms) at about 2.5 TFLOP/s; the T4's nominal FP32 peak is about 8 TFLOP/s (spec sheet figure, not measured here).
+
+**Status.** `tests/test_attention_v2_kernel.py` (26 tests) is written: all v1 shapes plus T = 1, 7, 31, 32, 63, 65, 1000, 1500; T = 2048 and 4096 against SDPA; v2 vs v1 up to T = 1200; the causal check inside a block and tile; two online-softmax rescale cases (a later tile with scores near 100, and the reverse) against a float64 reference; the large-score stability test; error cases. Tolerance 1e-4 (reasons in the test file's docstring). **None of it has run on a GPU yet.**
+
+**Questions you should be able to answer.**
+1. In the worked example, why is `alpha = exp(m_old - m_new)` applied to both `l` and `O`, and what would the output be if you applied it to only one?
+2. Why does v2 have no maximum T from shared memory while v1 does? What is the largest per-block buffer that still depends on the sequence?
+3. Why does giving each thread a 4 x 2 patch of scores increase the FMAs per shared-memory load, and what does it cost in registers?
+
+**Break it on purpose.** (a) Delete the line `for e... o[r][e] *= alpha[r]` (the output rescale) but keep the rescale of `l`: the result is correct whenever the row max never changes after the first tile, and wrong exactly in the `test_rescale_when_a_later_tile_has_much_larger_scores` case. (b) Replace `alpha = ... expf(m[r] - m_new)` by `1.0f`: same symptom. (c) Remove the `m[r] == -INFINITY` guard: padding rows and the first tile produce NaN in `alpha` and the NaNs reach the output.
