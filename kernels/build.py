@@ -1,6 +1,6 @@
 """Build (JIT-compile) and load the CUDA extensions with torch.utils.cpp_extension.
 
-    python kernels/build.py          # compile layernorm v0/v1 and attention v0, run a tiny smoke check
+    python kernels/build.py          # compile layernorm v0/v1 and attention v0/v1, run a tiny smoke check
 
 Needs an NVIDIA GPU and nvcc, so it only works on Kaggle/Colab, not on the CPU-only
 laptop. Importing this module is always safe (nothing is compiled at import time).
@@ -77,6 +77,16 @@ def attention_v0(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Ten
     return load_attention_v0().forward(q, k, v)
 
 
+def load_attention_v1():
+    return _load("attention_v1")
+
+
+def attention_v1(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Causal attention core with the v1 (tiled, exact softmax) kernel. Same interface as
+    attention_v0; additionally T must be <= 1200 (shared-memory limit, see attention_v1.cu)."""
+    return load_attention_v1().forward(q, k, v)
+
+
 if __name__ == "__main__":
     x = torch.randn(4, 16, 768, device="cuda")
     s, b = torch.ones(768, device="cuda"), torch.zeros(768, device="cuda")
@@ -86,4 +96,5 @@ if __name__ == "__main__":
         print(f"{name} built OK, max abs diff vs F.layer_norm: {err:.2e}")
     q, k, v = (torch.randn(2, 4, 100, 64, device="cuda") for _ in range(3))
     ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
-    print(f"attention_v0 built OK, max abs diff vs SDPA: {(attention_v0(q, k, v) - ref).abs().max().item():.2e}")
+    for name, fn in [("attention_v0", attention_v0), ("attention_v1", attention_v1)]:
+        print(f"{name} built OK, max abs diff vs SDPA: {(fn(q, k, v) - ref).abs().max().item():.2e}")
