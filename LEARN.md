@@ -527,7 +527,7 @@ Greedy decoding is fluent but repeats itself (the second sentence copies the fir
 
 At large sizes v0 is about 3.6x faster than our unfused LayerNorm, which is what fusing buys. But it LOSES to PyTorch's `F.layer_norm` at every size (1.1 to 1.5x slower). Effective bandwidth (read x + write y): v0 about 175 GB/s, `F.layer_norm` about 216 to 224 GB/s, T4 peak about 320 GB/s. Timings are medians of 7 repeats on one GPU of one Kaggle session.
 
-**Why v0 is slower: a hypothesis, NOT yet measured.** The likely cause is thread 0's serial final reduction: twice per row, 255 of 256 threads idle at a barrier while thread 0 does 255 dependent additions through shared memory. That is latency the other kernels do not pay. Other candidates I have not ruled out: three passes over the row from global memory, and 256-thread blocks being less well matched to D = 768 than PyTorch's launch shape. Only v1 can tell: v1 changes the reductions and nothing else, so if it closes the gap, the serial loop was the cause; if not, the hypothesis was wrong.
+**Why v0 is slower: a hypothesis, NOT yet measured.** The likely cause is thread 0's serial final reduction: twice per row, 255 of 256 threads idle at a barrier while thread 0 does 255 dependent additions through shared memory. That is latency the other kernels do not pay. Other candidates I have not ruled out: three passes over the row from global memory, and 256-thread blocks being less well matched to D = 768 than PyTorch's launch shape. Only v1 can tell: v1 changes the reductions and nothing else, so if it closes the gap, the serial loop was the cause; if not, the hypothesis was wrong. **Update after v1 (entry 16):** v1 recovered about 12% of v0's time but did not reach `F.layer_norm`, so the serial reduction was part of the cost, not all of it.
 **Questions you should be able to answer.**
 1. Why is LayerNorm memory-bound, and how does fusing it into one kernel make it faster?
 2. What would go wrong if you removed the second `__syncthreads()` (the one after thread 0 writes `s_mean`)?
@@ -563,7 +563,18 @@ So the serial part of v0 is gone: the only shared memory traffic is 8 floats, an
 
 **Shapes.** Same as v0: `(rows, D)` in, `(rows, D)` out; grid `(rows,)`, block `(256,)`; shared memory is now 8 + 2 floats instead of 256 + 2.
 
-**Status.** Builds and passes on a Kaggle Tesla T4: `tests/test_layernorm_v1_kernel.py` gives 20 passed in 2.25 s (adds D = 31, 32, 33, 1024 around the warp size, and a check that v1 agrees with v0). **No performance numbers for v1 are recorded here yet.**
+**Results on a Tesla T4** (Kaggle, torch 2.11.0+cu130, nvcc 13.0; `bench/results/layernorm_bench_t4_v0_v1.csv`, D = 768, float32). `tests/test_layernorm_v1_kernel.py`: 20 passed in 2.25 s (adds D = 31, 32, 33, 1024 around the warp size, and a check that v1 agrees with v0).
+
+| rows | v0 (ms) | v1 (ms) | F.layer_norm (ms) | unfused (ms) | v1 GB/s | F.layer_norm GB/s |
+|---|---|---|---|---|---|---|
+| 8192 | 0.2998 | 0.2653 | 0.2372 | 1.0784 | 189.7 | 212.2 |
+| 32768 | 1.1782 | 1.0472 | 0.9624 | 4.1707 | 192.2 | 209.2 |
+
+- **v1 vs v0:** v1 is about 12 to 13% faster than v0 at 8192 and 32768 rows (time ratio 1.13 and 1.12 in this run; about 190 to 196 GB/s vs about 168 to 175 GB/s across Kaggle runs). So replacing the serial reduction helps, which supports (but does not prove) the hypothesis in entry 15 that the serial reduction was a real cost.
+- **v1 vs `F.layer_norm`:** v1 is still about 9 to 16% slower (this run: 12% at 8192 rows, 9% at 32768 rows; `F.layer_norm` reached about 209 to 225 GB/s across runs). **The remaining gap is unexplained.** Candidates, none measured: v1 reads the row from global memory several times (three passes), v1 does no `float4` vectorized loads, and the block shape (256 threads) may not suit D = 768. Fixing the reduction alone was not enough to match PyTorch.
+- **v1 vs our unfused LayerNorm:** about 4x faster (4.06x and 3.98x in this run).
+- **Not reliable: the 1024-row numbers.** `F.layer_norm` at 1024 rows measured 0.041, 0.048 and 0.033 ms in three different runs, and v1's median (0.0528) is far from its own minimum (0.0400) in this run. Do not quote any 1024-row comparison. The 128-row numbers are all within about 1 ms of launch overhead and show no meaningful difference.
+- One GPU model, one session per run, 7 repeats each; run-to-run variation is the reason for quoting ranges.
 
 **Questions you should be able to answer.**
 1. What is a warp, and why can `__shfl_down_sync` skip shared memory and `__syncthreads()` inside one?
@@ -607,13 +618,26 @@ Total bytes = `(330 + T) * 4`. At T = 1024 that is 5,416 bytes. The default limi
 | scores for one block | `(i+1,)` in shared memory |
 | `out` | `(B, H, T, 64)` |
 
-**Why this version is slow (by design; v1 and v2 address each point).**
+**Why this version is probably slow (hypotheses, not measured; v1 and v2 address each point).**
 - **K and V are re-read from global memory for every query row.** Rows `i` and `i+1` of the same head read almost the same keys and values, but blocks share nothing. Arithmetic on the requests: at T = 1024, one head's row `i` requests `(i+1) * 64 * 2` floats of K and V, which summed over `i` is about 67M floats = 268 MB per head, 12.9 GB over the 48 heads of B=4, H=12, against 25 MB if each K and V element were read once. Much of that is served by the GPU's L2 cache, so this is the volume of requests, not measured DRAM traffic.
 - **Only one block works on each row**, and rows are very uneven: row 1023 does 1024x the work of row 0. Early rows use few of the 256 threads.
 - **Phase 1 is uncoalesced:** each thread reads a full 64-float key row, so neighbouring threads read addresses 256 bytes apart. (Phase 3 is coalesced.)
 - No tiling and no tensor cores. v1 will tile K and V so a block handles several query rows per K/V load; v2 will use an online softmax so scores are never held as a full row (removing the `T <= 8192` limit).
 
-**Status.** Written, tests written, not yet compiled or run on a GPU (no nvcc here). **No performance numbers exist, so no speed claim is made.** On the T4 the benchmark will also report which backend `F.scaled_dot_product_attention` actually used: PyTorch's FlashAttention backend needs Ampere or newer, so it is expected to be unavailable on a Turing GPU, but we check, not assume.
+**Results on a Tesla T4** (Kaggle, torch 2.11.0+cu130; B = 4, H = 12, Dh = 64, float32, causal; `bench/results/attention_bench_t4_v0.csv`). `tests/test_attention_v0_kernel.py`: 13 passed.
+
+| T | v0 (ms) | unfused PyTorch (ms) | SDPA default (ms) | v0 / unfused | v0 / SDPA |
+|---|---|---|---|---|---|
+| 256 | 3.52 | 0.671 | 0.220 | 5.2x slower | 16x slower |
+| 512 | 13.81 | 2.609 | 0.682 | 5.3x slower | 20x slower |
+| 1024 | 54.93 | 10.57 | 2.411 | 5.2x slower | 23x slower |
+
+- **v0 is slower than everything**, about 5x slower than our own unfused PyTorch attention and 16x to 23x slower than SDPA at T = 256 to 1024. It is a baseline, and it is a slow one.
+- **Time grows about 4x per doubling of T** at large T (3.92x from 256 to 512, 3.98x from 512 to 1024), as expected from quadratic work.
+- **Peak extra memory at T = 1024:** v0 12 MB, SDPA 12 MB, unfused 397 MB (about 33x more than v0). The 12 MB is just the output tensor (4 x 12 x 1024 x 64 x 4 bytes). So fusion does avoid materializing the `(B, H, T, T)` score matrix in global memory even though v0 is slow.
+- **Do not quote the T = 128 row for `cuda_v0`:** median 2.32 ms, min 0.94 ms, max 2.50 ms. That spread means the measurement is unstable, so no ratio at T = 128 is reported.
+- **Which "SDPA" this is.** On the T4 (sm75) PyTorch's FlashAttention backend is **unavailable** (it needs sm80 or newer), and so is the cuDNN attention backend. The default `F.scaled_dot_product_attention` ran PyTorch's **CUTLASS memory-efficient attention kernel** (`fmha_cutlassF_f32_aligned_64x64_rf_sm75`, backend `EFFICIENT_ATTENTION`); forcing that backend gives the same timing. Every "SDPA" number here is that kernel. It is not FlashAttention, and I will not call it that.
+- **The causes of v0's slowness listed below are hypotheses.** I have not profiled v0. Re-reading K and V from global memory for every query row, one query row per block, and uncoalesced K reads all fit the numbers, but nothing here has isolated them. Attention v1 changes the first one on purpose, so measuring v1 tests that hypothesis.
 
 **Questions you should be able to answer.**
 1. Why does subtracting the row max not change the softmax result, and what exactly breaks without it (give a score value)?

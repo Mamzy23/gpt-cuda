@@ -100,3 +100,10 @@
 - Student has not yet answered the LEARN.md questions for entries 1 to 17.
 
 **Next goal:** run the new Kaggle script, record the attention v0 results and SDPA backend honestly, then attention v1 (tiled K/V reuse).
+## Session 8 (2026-12-06)
+**Done**
+- Saved the Kaggle T4 benchmark results (torch 2.11.0+cu130, nvcc 13.0): `bench/results/layernorm_bench_t4_v0_v1.csv`, `attention_bench_t4_v0.csv`, `attention_bench_t4_v0.meta.json`.
+- LayerNorm, measured: v1 is about 12 to 13% faster than v0 at 8192 and 32768 rows (about 190 to 196 vs 168 to 175 GB/s across Kaggle runs), still about 9 to 16% slower than `F.layer_norm` (about 209 to 225 GB/s), and about 4x faster than our unfused LayerNorm. **The remaining gap to `F.layer_norm` is unexplained** (candidates, none measured: multiple global reads of the row, no `float4` loads, block shape). The 1024-row numbers are NOT reliable (`F.layer_norm` at 1024 rows: 0.041, 0.048, 0.033 ms in three runs).
+- Attention v0 (B=4, H=12, Dh=64), measured: about 5.2x slower than our unfused PyTorch attention and 16x to 23x slower than SDPA at T = 256 to 1024 (T = 1024: v0 54.9 ms, unfused 10.6 ms, SDPA 2.41 ms). Time grows about 4x per doubling of T. Peak extra memory at T = 1024: v0 12 MB, SDPA 12 MB, unfused 397 MB (about 33x more than v0), so the fused kernel avoids the `(B, H, T, T)` matrix even though it is slow. The T = 128 `cuda_v0` timing is unstable (median 2.32, min 0.94, max 2.50 ms) and is not quoted.
+- **SDPA on the T4 is not FlashAttention.** FlashAttention (needs sm80+) and cuDNN attention are unavailable on sm75; the default `F.scaled_dot_product_attention` ran PyTorch's CUTLASS memory-efficient kernel (`fmha_cutlassF_f32_aligned_64x64_rf_sm75`).
+- v0's slowness causes (K/V re-read per query row, one row per block) are hypotheses until v1 is measured.
