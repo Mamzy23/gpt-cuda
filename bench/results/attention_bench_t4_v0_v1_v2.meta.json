@@ -1,0 +1,79 @@
+{
+  "device": "Tesla T4",
+  "torch": "2.11.0+cu130",
+  "B": 4,
+  "H": 12,
+  "Dh": 64,
+  "T=128": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  },
+  "T=256": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  },
+  "T=512": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  },
+  "T=1024": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  },
+  "T=2048": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  },
+  "T=4096": {
+    "sdpa_backends": {
+      "FLASH_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "EFFICIENT_ATTENTION": "ok",
+      "CUDNN_ATTENTION": "unavailable: No available kernel. Aborting execution.",
+      "MATH": "ok"
+    },
+    "sdpa_default_kernels": [
+      "fmha_cutlassF_f32_aligned_64x64_rf_sm75(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm75, true, 64, 64, 64, true, true>::Params)"
+    ],
+    "sdpa_default_backend_guess": "EFFICIENT_ATTENTION"
+  }
+}
