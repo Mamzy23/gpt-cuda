@@ -21,9 +21,10 @@ os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.5")
 _cache = {}
 
 
-def _load(stem: str):
+def _load(stem: str, ptxas_info: bool = False):
     """Compile (first call; cached on disk afterwards) and return the extension module
-    for kernels/<stem>.cu, e.g. "layernorm_v0"."""
+    for kernels/<stem>.cu, e.g. "layernorm_v0". ptxas_info=True makes the build log show
+    each kernel's register count, spills and shared memory (nvcc --ptxas-options=-v)."""
     if stem not in _cache:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available: the kernels can only be built on a GPU machine.")
@@ -32,7 +33,7 @@ def _load(stem: str):
         _cache[stem] = load(
             name=f"{stem}_ext",
             sources=[str(KERNELS_DIR / f"{stem}.cu")],
-            extra_cuda_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"] + (["--ptxas-options=-v"] if ptxas_info else []),
             verbose=True,
         )
     return _cache[stem]
@@ -88,7 +89,7 @@ def attention_v1(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Ten
 
 
 def load_attention_v2():
-    return _load("attention_v2")
+    return _load("attention_v2", ptxas_info=True)
 
 
 def attention_v2(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
