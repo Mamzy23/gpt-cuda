@@ -1,0 +1,34 @@
+{
+  "what": "GPU profile of the baseline GPT-2 124M forward pass, B=4, T=1024, float32, random weights",
+  "device": "Tesla T4",
+  "torch": "2.11.0+cu130",
+  "iters_profiled": 3,
+  "attributed_cuda_ms_per_forward": 516.501,
+  "all_kernel_ms_per_forward": 928.918,
+  "attribution_coverage": 0.556,
+  "layernorm_share": 0.034,
+  "attention_core_share": 0.3213,
+  "amdahl_upper_bound_speedup_if_both_were_free": 1.551,
+  "assumed_kernel_speedups": {
+    "layernorm": 4.0,
+    "attention_core": 3.83
+  },
+  "amdahl_predicted_speedup_with_assumed_kernel_speedups": 1.357,
+  "top_15_kernels_ms_per_forward": [
+    ["volta_sgemm_128x128_tn", 244.571],
+    ["scope:attention", 191.606],
+    ["scope:feed_forward", 155.283],
+    ["scope:output_head", 78.489],
+    ["scope:gelu", 45.256],
+    ["volta_sgemm_64x64_nn", 22.608],
+    ["void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:", 22.354],
+    ["void (anonymous namespace)::softmax_warp_forward<float, float, float, 10, false, false>(fl", 21.996],
+    ["volta_sgemm_128x64_nn", 21.117],
+    ["void at::native::vectorized_elementwise_kernel<4, at::native::BUnaryFunctor<float, float, ", 20.251],
+    ["Memcpy DtoD (Device -> Device)", 20.005],
+    ["void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, ", 15.217],
+    ["scope:layernorm", 14.55],
+    ["void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std:", 11.131],
+    ["void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, ", 7.39]
+  ]
+}

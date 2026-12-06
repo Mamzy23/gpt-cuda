@@ -1,0 +1,29 @@
+device,kind,config,batch,T,median_ms,min_ms,max_ms,tokens_per_s,peak_extra_MB,speedup_vs_baseline,max_abs_logit_diff_vs_baseline,note
+Tesla T4,forward,baseline,1,128,14.107,13.641,21.413,9074,24.9,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,1,128,13.1,12.759,13.413,9771,24.9,1.077,2.44e-04,
+Tesla T4,forward,attention_only,1,128,13.56,13.335,13.884,9440,24.9,1.04,1.53e-04,
+Tesla T4,forward,both,1,128,12.903,12.518,13.121,9920,24.9,1.093,1.83e-04,
+Tesla T4,forward,baseline,1,512,51.871,51.567,51.918,9871,100.2,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,1,512,50.628,50.531,50.645,10113,100.0,1.025,2.44e-04,
+Tesla T4,forward,attention_only,1,512,46.899,46.528,47.298,10917,100.2,1.106,2.14e-04,
+Tesla T4,forward,both,1,512,45.967,45.815,46.128,11138,100.0,1.128,1.83e-04,
+Tesla T4,forward,baseline,1,1024,115.791,115.386,116.228,8844,199.3,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,1,1024,114.052,113.941,114.12,8978,199.3,1.015,2.44e-04,
+Tesla T4,forward,attention_only,1,1024,94.687,93.96,95.552,10815,199.3,1.223,2.44e-04,
+Tesla T4,forward,both,1,1024,92.713,92.115,92.943,11045,199.3,1.249,2.75e-04,
+Tesla T4,forward,baseline,4,128,46.65,46.538,46.943,10975,100.2,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,4,128,46.074,45.934,46.351,11113,100.0,1.012,2.44e-04,
+Tesla T4,forward,attention_only,4,128,45.616,45.372,45.976,11224,100.2,1.023,2.14e-04,
+Tesla T4,forward,both,4,128,45.092,45.04,45.265,11355,100.0,1.035,2.44e-04,
+Tesla T4,forward,baseline,4,512,202.667,201.932,203.079,10105,398.6,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,4,512,199.177,197.934,199.591,10282,398.6,1.018,2.44e-04,
+Tesla T4,forward,attention_only,4,512,181.738,180.727,181.974,11269,398.6,1.115,2.44e-04,
+Tesla T4,forward,both,4,512,175.424,175.114,176.524,11675,398.6,1.155,2.14e-04,
+Tesla T4,forward,baseline,4,1024,448.558,446.961,449.954,9131,798.0,1.0,0.00e+00,
+Tesla T4,forward,layernorm_only,4,1024,437.301,436.76,438.378,9367,798.0,1.026,3.05e-04,
+Tesla T4,forward,attention_only,4,1024,358.688,357.418,359.881,11419,798.0,1.251,2.75e-04,
+Tesla T4,forward,both,4,1024,350.914,350.526,351.931,11672,798.0,1.278,3.05e-04,
+Tesla T4,generate,baseline,1,4,818.0,815.5,869.9,78.24,,1.0,,"64 new tokens, no KV cache, prompt 4 tokens; tokens equal baseline: True"
+Tesla T4,generate,both,1,4,561.1,559.3,563.5,114.07,,1.458,,"64 new tokens, no KV cache, prompt 4 tokens; tokens equal baseline: True"
+Tesla T4,generate,baseline,1,512,3834.9,3832.8,3855.6,16.69,,1.0,,"64 new tokens, no KV cache, prompt 512 tokens; tokens equal baseline: True"
+Tesla T4,generate,both,1,512,3364.4,3361.9,3373.4,19.02,,1.14,,"64 new tokens, no KV cache, prompt 512 tokens; tokens equal baseline: True"

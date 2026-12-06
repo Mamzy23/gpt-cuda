@@ -1,0 +1,18 @@
+level,name,cuda_ms_per_forward,share_pct
+group,"linear/matmul (q,k,v,out projections, feed-forward, output head)",270.872,52.44
+category,attention_projections,65.557,12.69
+category,feed_forward_matmuls,126.826,24.55
+category,output_head,78.489,15.2
+group,"attention core (scores matmul, scale/mask/copies, softmax, weights@V)",165.96,32.13
+category,attention_matmuls,56.85,11.01
+category,softmax,28.714,5.56
+category,attention_other,80.396,15.57
+group,LayerNorm,17.566,3.4
+category,layernorm,17.566,3.4
+group,GELU,57.474,11.13
+category,gelu,57.474,11.13
+group,"other (embeddings, residual adds, feed-forward misc)",4.629,0.9
+category,embeddings,0.321,0.06
+category,feed_forward_other,0.0,0.0
+category,residual_and_other,4.308,0.83
+total,all attributed CUDA kernel time,516.501,100.0
