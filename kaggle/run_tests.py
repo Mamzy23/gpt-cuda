@@ -44,7 +44,7 @@ KERNEL_TEST_GLOB = "test_*_kernel.py"
 # bench script -> CSV it writes (into RESULTS_DIR). Every bench/bench_*.py must be listed.
 BENCHES = {
     "bench_layernorm.py": "layernorm_bench_t4_v0_v1.csv",
-    "bench_attention.py": "attention_bench_t4_v0_v1.csv",
+    "bench_attention.py": "attention_bench_t4_v0_v1_v2.csv",
 }
 
 
