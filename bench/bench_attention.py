@@ -37,6 +37,7 @@ import csv
 import json
 import statistics
 import sys
+import warnings
 from pathlib import Path
 
 import torch
@@ -102,9 +103,14 @@ def probe_sdpa_backends(q, k, v):
             works[name] = "not in this PyTorch"
             continue
         try:
-            with sdpa_kernel(backend):
-                F.scaled_dot_product_attention(q, k, v, is_causal=True)
-            torch.cuda.synchronize()
+            # Only THESE probe calls are silenced: when a backend cannot run, PyTorch prints a
+            # UserWarning explaining why (which also lands in `works` below via the exception),
+            # and those warnings would bury real errors. The timed calls stay unfiltered.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with sdpa_kernel(backend):
+                    F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                torch.cuda.synchronize()
             works[name] = "ok"
         except Exception as e:  # noqa: BLE001 - any failure means "not usable here"
             works[name] = "unavailable: " + str(e).strip().splitlines()[0][:120]
